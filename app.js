@@ -5,6 +5,7 @@
 
   const KEY = 'daybook.v1';
   const PREVIEW = !!window.DAYBOOK_PREVIEW; // set by the hosted preview page
+  const SCANNER = window.DaybookReceipt; // receipt.js, left out of the preview
   const DEFAULT_CATS = {
     expense: ['Groceries', 'Housing', 'Transport', 'Eating out', 'Bills', 'Health', 'Shopping', 'Fun', 'Other'],
     income: ['Salary', 'Freelance', 'Gift', 'Other'],
@@ -298,6 +299,7 @@
       <button class="btn primary" data-act="newTx" data-type="expense">Add expense</button>
       <button class="btn" data-act="newTx" data-type="income">Add income</button>
     </div>
+    ${SCANNER ? `<label class="btn scan">Scan a receipt<input id="receiptPhoto" type="file" accept="image/*" data-change="scanReceipt" hidden></label>` : ''}
     ${groups || `<p class="empty">No entries in ${esc(monthName(ui.month, { month: 'long' }))} yet.</p>`}`;
   }
 
@@ -465,6 +467,10 @@
     };
     return `<form class="sheet-body" data-form="tx">
       <header><h2>${sh.isNew ? 'New entry' : 'Edit entry'}</h2><button type="button" class="icon-btn" data-act="closeSheet" aria-label="Close">${ICON.close}</button></header>
+      ${sh.scan ? `<div class="notice">
+        <p>${sh.scan.amount ? (sh.scan.sure ? 'Read from the receipt. Check the amount before saving.' : 'No total line found, so this is the largest amount on the receipt. Check it before saving.') : 'Could not read an amount from this photo. Type it in, or try again with the receipt flat and well lit.'}</p>
+        ${sh.scan.others.length ? `<div class="chips"><span class="meta">Also on the receipt:</span>${sh.scan.others.map(a => `<button type="button" class="chip-btn num" data-act="useAmount" data-cents="${a}">${(a / 100).toFixed(2)}</button>`).join('')}</div>` : ''}
+      </div>` : ''}
       ${seg('type', [['expense', 'Expense'], ['income', 'Income']], t.type)}
       <label class="field"><span>Amount (${esc(S.currency)})</span><input id="txAmount" class="amount num" name="amount" type="text" inputmode="decimal" placeholder="0.00" value="${t.amount ? (t.amount / 100).toFixed(2) : ''}" required></label>
       <p class="error" id="txError" hidden>Enter an amount above zero, like 12.50.</p>
@@ -478,6 +484,14 @@
     </form>`;
   }
 
+  function sheetBusy() {
+    return `<div class="sheet-body busy">
+      <header><h2>Reading the receipt</h2><button type="button" class="icon-btn" data-act="closeSheet" aria-label="Cancel">${ICON.close}</button></header>
+      <div class="bar"><span id="scanBar" style="width:4%"></span></div>
+      <p class="meta" id="scanNote">The photo is read on this phone and is not uploaded or kept. The first scan takes a little longer.</p>
+    </div>`;
+  }
+
   /* ---------- render ---------- */
   const TABS = [['today', 'Today'], ['money', 'Money'], ['insights', 'Insights'], ['settings', 'Settings']];
   const VIEWS = { today: viewToday, money: viewMoney, insights: viewInsights, settings: viewSettings };
@@ -489,7 +503,8 @@
   function renderSheet() {
     const el = $('#sheet');
     if (!ui.sheet) { el.hidden = true; el.innerHTML = ''; return; }
-    el.innerHTML = `<div class="sheet" role="dialog" aria-modal="true">${ui.sheet.kind === 'task' ? sheetTask(ui.sheet) : sheetTx(ui.sheet)}</div>`;
+    const body = { task: sheetTask, tx: sheetTx, busy: sheetBusy }[ui.sheet.kind](ui.sheet);
+    el.innerHTML = `<div class="sheet" role="dialog" aria-modal="true">${body}</div>`;
     el.hidden = false;
     const first = el.querySelector(ui.sheet.kind === 'task' ? '#taskTitle' : '#txAmount');
     if (first && ui.sheet.isNew) first.focus();
@@ -531,6 +546,7 @@
     editTx: el => { const t = S.tx.find(x => x.id === el.dataset.id); if (t) { ui.sheet = { kind: 'tx', isNew: false, tx: { ...t } }; renderSheet(); } },
     deleteTx: () => { const id = ui.sheet.tx.id; S.tx = S.tx.filter(t => t.id !== id); closeSheet(); touch(); toast('Entry deleted'); },
     closeSheet,
+    useAmount: el => { $('#txAmount').value = (el.dataset.cents / 100).toFixed(2); $('#txError').hidden = true; },
     delCat: el => { const { type, cat } = el.dataset; S.cats[type] = S.cats[type].filter(c => c !== cat); touch(); },
     erase: () => {
       if (!ui.armed) { ui.armed = true; render(); return; }
@@ -555,6 +571,26 @@
 
   const CHANGE = {
     toggleTask: el => { toggleTask(el.dataset.id, ui.day); render(); },
+    scanReceipt: async el => {
+      const file = el.files && el.files[0];
+      el.value = '';
+      if (!file) return;
+      const job = ui.sheet = { kind: 'busy' };
+      renderSheet();
+      try {
+        const r = await SCANNER.scan(file, TODAY, p => { const b = $('#scanBar'); if (b) b.style.width = Math.max(4, Math.round(p * 100)) + '%'; });
+        if (ui.sheet !== job) return; // cancelled
+        ui.sheet = {
+          kind: 'tx', isNew: true, scan: r,
+          tx: { id: uid(), type: 'expense', amount: r.amount || 0, cat: '', note: r.note, date: r.date || TODAY },
+        };
+        renderSheet();
+      } catch (e) {
+        if (ui.sheet !== job) return;
+        closeSheet();
+        toast(navigator.onLine === false ? 'The scanner needs internet the first time it is used.' : 'Could not read that photo. Try another one.');
+      }
+    },
     setCurrency: el => { S.currency = el.value; touch(); },
     restore: el => {
       const file = el.files && el.files[0];
