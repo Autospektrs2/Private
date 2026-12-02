@@ -279,7 +279,7 @@
       return `<section class="daygroup">
         <h3><span>${esc(dfmt(day, { weekday: 'short', day: 'numeric', month: 'short' }))}</span><span class="num">${money(net, { signed: true })}</span></h3>
         <ul class="rows">${rows.map(t => `<li><button class="row" data-act="editTx" data-id="${t.id}">
-          <span class="row-text"><span>${esc(t.cat)}</span>${t.note ? `<span class="meta">${esc(t.note)}</span>` : ''}</span>
+          <span class="row-text"><span>${esc(t.cat)}</span>${t.note || t.receipt?.time ? `<span class="meta">${esc([t.note, t.receipt?.time].filter(Boolean).join(' · '))}</span>` : ''}</span>
           <span class="num ${t.type === 'income' ? 'is-income' : ''}">${money(t.type === 'income' ? t.amount : -t.amount, { signed: true })}</span>
         </button></li>`).join('')}</ul>
       </section>`;
@@ -362,6 +362,13 @@
     });
     const selM = months.find(x => x.key === m);
     const maxCat = cats.length ? cats[0].amount : 1;
+    const bought = new Map();
+    list.filter(t => t.type === 'expense' && t.receipt).forEach(t => t.receipt.items.forEach(it => {
+      const k = it.name.toLowerCase();
+      const b = bought.get(k) || { name: it.name, amount: 0, times: 0 };
+      b.amount += it.amount; b.times++; bought.set(k, b);
+    }));
+    const topItems = [...bought.values()].sort((a, b) => b.amount - a.amount).slice(0, 8);
 
     return `${monthNav('Insights')}
     ${sampleBanner()}
@@ -390,6 +397,13 @@
         <tbody>${months.map(x => `<tr><td>${esc(monthName(x.key, { month: 'short', year: '2-digit' }))}</td><td class="num">${money(x.inc)}</td><td class="num">${money(x.exp)}</td><td class="num">${money(x.inc - x.exp)}</td></tr>`).join('')}</tbody></table></div>
       </details>
     </section>
+    ${topItems.length ? `<section class="card">
+      <h2>Items from receipts</h2>
+      <ul class="rows">${topItems.map(it => `<li><div class="row">
+        <span class="row-text"><span>${esc(it.name)}</span><span class="meta">bought ${it.times === 1 ? 'once' : it.times + ' times'}</span></span>
+        <span class="num">${money(it.amount)}</span>
+      </div></li>`).join('')}</ul>
+    </section>` : ''}
     ${top.length ? `<section class="card">
       <h2>Biggest expenses</h2>
       <ul class="rows">${top.map(t => `<li><button class="row" data-act="editTx" data-id="${t.id}">
@@ -477,11 +491,30 @@
       ${cats('expense')}${cats('income')}
       <label class="field"><span>Note (optional)</span><input id="txNote" name="note" type="text" value="${esc(t.note)}" maxlength="80"></label>
       <label class="field"><span>Date</span><input id="txDate" name="date" type="date" value="${t.date}" required></label>
+      ${t.receipt ? receiptFields(t.receipt) : ''}
       <div class="actions">
         ${sh.isNew ? '' : '<button type="button" class="btn danger" data-act="deleteTx">Delete</button>'}
         <button class="btn primary" type="submit">Save</button>
       </div>
     </form>`;
+  }
+
+  function receiptFields(r) {
+    const total = r.items.reduce((a, i) => a + i.amount, 0);
+    return `<div class="receipt">
+      <h3>From the receipt</h3>
+      <div class="two">
+        <label class="field"><span>Time</span><input id="rcTime" name="rcTime" type="time" value="${esc(r.time)}"></label>
+        <label class="field"><span>Paid by</span><select id="rcPay" name="rcPay">${['', 'Card', 'Cash'].map(p => `<option value="${p}" ${p === r.pay ? 'selected' : ''}>${p || 'Not set'}</option>`).join('')}</select></label>
+      </div>
+      <label class="field"><span>Address</span><input id="rcAddress" name="rcAddress" type="text" value="${esc(r.address)}" maxlength="80"></label>
+      ${r.items.length ? `<div class="field"><span>Items (${r.items.length}), adding up to ${money(total)}</span>
+        <ul class="items">${r.items.map((it, i) => `<li data-item="${i}">
+          <input type="text" name="itemName" value="${esc(it.name)}" aria-label="Item name" maxlength="60">
+          <input type="text" class="num" name="itemAmount" inputmode="decimal" value="${(it.amount / 100).toFixed(2)}" aria-label="Item price">
+          <button type="button" class="icon-btn" data-act="dropItem" aria-label="Remove ${esc(it.name)}">${ICON.close}</button>
+        </li>`).join('')}</ul></div>` : '<p class="meta">No separate items were read from this receipt.</p>'}
+    </div>`;
   }
 
   function sheetBusy() {
@@ -543,9 +576,10 @@
       ui.sheet = { kind: 'tx', isNew: true, tx: { id: uid(), type: el.dataset.type, amount: 0, cat: '', note: '', date } };
       renderSheet();
     },
-    editTx: el => { const t = S.tx.find(x => x.id === el.dataset.id); if (t) { ui.sheet = { kind: 'tx', isNew: false, tx: { ...t } }; renderSheet(); } },
+    editTx: el => { const t = S.tx.find(x => x.id === el.dataset.id); if (t) { ui.sheet = { kind: 'tx', isNew: false, tx: JSON.parse(JSON.stringify(t)) }; renderSheet(); } },
     deleteTx: () => { const id = ui.sheet.tx.id; S.tx = S.tx.filter(t => t.id !== id); closeSheet(); touch(); toast('Entry deleted'); },
     closeSheet,
+    dropItem: el => el.closest('li').remove(),
     useAmount: el => { $('#txAmount').value = (el.dataset.cents / 100).toFixed(2); $('#txError').hidden = true; },
     delCat: el => { const { type, cat } = el.dataset; S.cats[type] = S.cats[type].filter(c => c !== cat); touch(); },
     erase: () => {
@@ -582,7 +616,10 @@
         if (ui.sheet !== job) return; // cancelled
         ui.sheet = {
           kind: 'tx', isNew: true, scan: r,
-          tx: { id: uid(), type: 'expense', amount: r.amount || 0, cat: '', note: r.note, date: r.date || TODAY },
+          tx: {
+            id: uid(), type: 'expense', amount: r.amount || 0, cat: '', note: r.note, date: r.date || TODAY,
+            receipt: { time: r.time, address: r.address, pay: r.pay, items: r.items },
+          },
         };
         renderSheet();
       } catch (e) {
@@ -635,6 +672,15 @@
       t.cat = (f.querySelector(`[name="cat-${t.type}"]:checked`) || {}).value || 'Other';
       t.note = f.note.value.trim();
       t.date = f.date.value || TODAY;
+      if (t.receipt) {
+        t.receipt = {
+          time: f.rcTime.value, address: f.rcAddress.value.trim(), pay: f.rcPay.value,
+          items: [...f.querySelectorAll('.items li')].map(li => ({
+            name: li.querySelector('[name=itemName]').value.trim(),
+            amount: parseAmount(li.querySelector('[name=itemAmount]').value),
+          })).filter(i => i.name && i.amount),
+        };
+      }
       const i = S.tx.findIndex(x => x.id === t.id);
       if (i >= 0) S.tx[i] = t; else S.tx.push(t);
       ui.month = t.date.slice(0, 7);
