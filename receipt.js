@@ -12,6 +12,9 @@ window.DaybookReceipt = (() => {
   const TAX = /\b(PVN|VAT|TAX|MWST|UST|TVA|IVA|KM|ALV|MOMS)\b/;
   const STREET = /\b(IELA|IELA\.|BULV|BULVARIS|PROSPEKTS|GATVE|SOSEJA|LAUKUMS|STREET|ROAD|LANE|AVENUE|DRIVE|SQUARE|BOULEVARD|STRASSE|PLATZ|WEG|RUE|CALLE|VIA|ULICA|TANAV|MAANTEE|GATAN|VAGEN|KATU|TIE)\b|\b(ST|RD|AVE|BLVD|STR|UL|TN|PST|G)\.?\s*\d|STRASSE\b|\bLV ?- ?\d{4}\b|\b[A-Z]{1,2}\d[A-Z\d]? ?\d[A-Z]{2}\b/;
   const NOT_ITEM = /\b(TERMINAL|AUTH|CEKS|RECEIPT|KVITS|REG|TEL|TALR|WWW|PAYMENT|MAKSAJUM|BANK|IBAN|ROUNDING|NOAPALO)\b/;
+  const DISCOUNT = /DISCOUNT|ATLAID|RABATT|SAVED|SAVING|IETAUPIJ|REMISE|DESCUENTO|ZNIZKA|NUOLAID|ALLAHINDLUS/;
+  const SUBTOTAL = /SUB ?TOTAL|STARPSUMMA|ZWISCHENSUMME/;
+  const QTY = /(\d+(?:[.,]\d{1,3})?)\s*(kg|gab|gb|pcs|st|l|g)?\.?\s*[x×*@]\s*(\d+[.,]\d{2})(?!\d)/i;
   const CARD = /\b(CARD|KARTE|KARTI|VISA|MASTERCARD|MAESTRO|DEBIT|CREDIT|CONTACTLESS|BEZKONTAKTA|KARTENZAHLUNG|CARTE|TARJETA)\b/;
   const CASH = /\b(CASH|SKAIDRA|SKAIDRA NAUDA|BAR|BARGELD|ESPECES|EFECTIVO|GOTOWKA|SULARAHA)\b/;
 
@@ -52,7 +55,7 @@ window.DaybookReceipt = (() => {
     norm.forEach((line, i) => {
       const found = amountsIn(line);
       if (!NOT_AMOUNT.test(line)) all.push(...found);
-      if (TOTAL.test(line) && !NOT_TOTAL.test(line)) {
+      if (TOTAL.test(line) && !NOT_TOTAL.test(line) && !DISCOUNT.test(line)) {
         const here = found.length ? found : (norm[i + 1] && !NOT_TOTAL.test(norm[i + 1]) ? amountsIn(norm[i + 1]) : []);
         totals.push(...here);
       }
@@ -75,34 +78,81 @@ window.DaybookReceipt = (() => {
     const addrAt = norm.findIndex((l, i) => lines[i] !== shop && STREET.test(l) && /\d/.test(l) && !amountsIn(l).length);
     const address = addrAt >= 0 ? clean(lines[addrAt]).slice(0, 80) : '';
 
-    // Items: priced lines above the first total or subtotal line.
-    const stop = norm.findIndex(l => TOTAL.test(l) || NOT_TOTAL.test(l));
-    const items = [];
-    lines.slice(0, stop >= 0 ? stop : lines.length).forEach((line, i) => {
-      const n = norm[i];
-      const found = [...line.matchAll(AMOUNT)];
-      if (!found.length || i === addrAt || TAX.test(n) || NOT_ITEM.test(n)) return;
-      const last = found[found.length - 1];
-      const cents = amountsIn(n).pop();
-      let name = line.slice(0, last.index + (last[0].length - last[0].trimStart().length));
-      // drop "2 x 1,29" style quantity tails, currency signs and stray symbols
-      name = clean(name.replace(/\d+([.,]\d+)?\s*(x|X|\*|gab\.?|pcs\.?)\s*\d*([.,]\d+)?\s*$/, '').replace(/[€$£*#|=_~]+/g, ' ').replace(/[\s.,:;-]+$/, ''));
-      if ((name.match(/\p{L}/gu) || []).length < 3 || !cents) return;
-      items.push({ name: name.slice(0, 60), amount: cents });
-    });
+    // Items: lines between the header and the first total or subtotal line.
+    const stop = norm.findIndex(l => (TOTAL.test(l) && !DISCOUNT.test(l)) || SUBTOTAL.test(l));
+    const end = stop >= 0 ? stop : lines.length;
+    const head = Math.max(addrAt, lines.indexOf(shop));
+    const letters = t => (t.match(/\p{L}/gu) || []).length;
+    const num = t => parseFloat(t.replace(',', '.'));
+    const tidy = t => clean(t.replace(/[€$£*#|=_~]+/g, ' ').replace(/\b(EUR|USD|GBP)\b/gi, ' ').replace(/\s[x×@]\s*$/i, '').replace(/[\s.,:;-]+$/, ''));
 
-    // Some receipts are read as a column of names and a separate column of prices: pair them in order.
-    if (!items.length) {
-      const head = Math.max(addrAt, lines.indexOf(shop));
-      const names = [], prices = [];
-      lines.slice(0, stop >= 0 ? stop : lines.length).forEach((line, i) => {
-        if (i <= head || TAX.test(norm[i]) || NOT_ITEM.test(norm[i])) return;
-        const found = amountsIn(norm[i]);
-        const letters = (line.match(/\p{L}/gu) || []).length;
-        if (found.length === 1 && letters < 2) prices.push(found[0]);
-        else if (!found.length && letters >= 3 && !/\d{5,}/.test(line)) names.push(clean(line).slice(0, 60));
+    const rows = [];
+    for (let i = head + 1; i < end; i++) {
+      const line = lines[i], n = norm[i];
+      if (TAX.test(n) || NOT_ITEM.test(n) || DISCOUNT.test(n) || /(^|\s)-\s?\d+[.,]\d{2}/.test(line)) continue;
+      const q = line.match(QTY);
+      const am = [...line.matchAll(AMOUNT)];
+      const cut = q ? q.index : am.length ? am[am.length - 1].index + am[am.length - 1][0].search(/\d/) : line.length;
+      const name = tidy(line.slice(0, cut));
+      rows.push({ i, q, cents: amountsIn(n), name: letters(name) >= 3 ? name.slice(0, 60) : '' });
+    }
+    const applyQty = (it, r) => {
+      it.qty = num(r.q[1]);
+      it.unit = (r.q[2] || '').toLowerCase();
+      it.unitPrice = Math.round(num(r.q[3]) * 100);
+      if (r.cents.length >= 2) it.amount = r.cents[r.cents.length - 1];   // line total printed after the unit price
+      else if (!it.amount || it.row === r.i) it.amount = Math.round(it.qty * it.unitPrice);
+    };
+    const build = (name, r) => {
+      const it = { name, qty: null, unit: '', unitPrice: null, amount: r.q ? 0 : r.cents[r.cents.length - 1] || 0, row: r.i };
+      if (r.q) applyQty(it, r);
+      return it;
+    };
+    const plainName = r => r.name && !r.cents.length && !r.q && !/\d{5,}/.test(r.name);
+    const namesOnly = rows.filter(plainName);
+    const pricesOnly = rows.filter(r => !r.name && r.cents.length === 1 && !r.q);
+    const items = [];
+    if (!rows.some(r => r.name && r.cents.length) && namesOnly.length > 1 && namesOnly.length === pricesOnly.length) {
+      // read as a column of names followed by a column of prices: pair them in order
+      namesOnly.forEach((r, k) => items.push(build(r.name, pricesOnly[k])));
+    } else {
+      let pending = null;
+      rows.forEach(r => {
+        const last = items[items.length - 1];
+        const named = pending && pending.i === r.i - 1 ? pending : null;
+        if (r.name && (r.cents.length || r.q)) items.push(build(r.name, r));
+        else if (!r.name && r.q && last && last.row === r.i - 1 && last.qty === null) { applyQty(last, r); last.row = r.i; }
+        else if (!r.name && (r.q || r.cents.length) && named) items.push(build(named.name, r));
+        pending = plainName(r) ? r : null;
       });
-      if (names.length && names.length === prices.length) names.forEach((name, i) => items.push({ name, amount: prices[i] }));
+    }
+    const goods = items.filter(it => it.amount > 0).slice(0, 60).map(({ row, ...it }) => it);
+
+    // Discounts: a "total discount" line wins, otherwise add up the discount lines.
+    let discount = 0, discountTotal = 0;
+    norm.forEach((l, i) => {
+      const a = amountsIn(l);
+      if (!a.length) return;
+      if (DISCOUNT.test(l)) {
+        if (TOTAL.test(l) || /KOPEJ|TOTAL/.test(l)) discountTotal = Math.max(discountTotal, ...a);
+        else discount += a[a.length - 1];
+      } else if (i < end && /(^|\s)-\s?\d+[.,]\d{2}/.test(lines[i])) discount += a[a.length - 1];
+    });
+    discount = discountTotal || discount;
+
+    // Tax: the tax amount is the smallest amount on a tax line (net and gross may sit beside it).
+    let tax = 0;
+    norm.forEach(l => {
+      if (!TAX.test(l) || TOTAL.test(l) || /\bBEZ\b|EXCL|NETTO|INCL|WITHOUT/.test(l)) return;
+      const a = amountsIn(l);
+      if (a.length) tax += Math.min(...a);
+    });
+    if (amount && tax >= amount) tax = 0;
+    // Tax printed away from its label: find the net + tax pair that adds up to the total.
+    if (!tax && amount && norm.some(l => TAX.test(l) && /\d\s?%/.test(l))) {
+      const pool = [...new Set(norm.flatMap(amountsIn))];
+      const t = pool.filter(x => x < amount * 0.3 && pool.includes(amount - x));
+      if (t.length) tax = Math.min(...t);
     }
 
     const tail = stop >= 0 ? norm.slice(stop) : norm;
@@ -115,7 +165,8 @@ window.DaybookReceipt = (() => {
       date: findDate(text, today),
       note: shop ? clean(shop).slice(0, 40) : '',
       time, address, pay,
-      items: items.slice(0, 60),
+      discount, tax,
+      items: goods,
     };
   }
 

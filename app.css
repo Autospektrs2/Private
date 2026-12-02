@@ -177,10 +177,16 @@ label.btn { cursor: pointer; }
 .two { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 .two > * { min-width: 0; }
 .field input[type=time], .field select { width: 100%; min-height: 44px; padding: 0 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--bg); font-size: 16px; }
-.items { display: flex; flex-direction: column; gap: 6px; }
-.items li { display: flex; align-items: center; gap: 6px; }
-.items li input[name=itemName] { flex: 1; min-width: 0; width: auto; }
-.items li input[name=itemAmount] { flex: none; width: 5.5em; text-align: right; }
+.items { display: flex; flex-direction: column; gap: 10px; }
+.item { display: flex; flex-direction: column; gap: 8px; padding: 10px; border: 1px solid var(--line); border-radius: 12px; }
+.item-top { display: flex; align-items: center; gap: 4px; }
+.item-top input { flex: 1; min-width: 0; font-weight: 600; }
+.item-nums { display: grid; grid-template-columns: 1.3fr 1fr 1fr; gap: 8px; }
+.item-nums label { min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.item-nums span { color: var(--ink-2); font-size: .75rem; font-weight: 600; }
+.item-nums input { width: 100%; min-width: 0; }
+.item-nums input.num { text-align: right; }
+.item select { width: 100%; }
 div.row { cursor: default; }
 
 /* insights */

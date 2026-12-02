@@ -51,7 +51,7 @@
   function blank() {
     return {
       v: 1, currency: 'EUR', sample: false,
-      tasks: [], done: {}, tx: [],
+      tasks: [], done: {}, tx: [], itemCats: {},
       cats: { expense: [...DEFAULT_CATS.expense], income: [...DEFAULT_CATS.income] },
     };
   }
@@ -61,6 +61,7 @@
     return {
       ...b, ...o,
       done: o.done && typeof o.done === 'object' ? o.done : {},
+      itemCats: o.itemCats && typeof o.itemCats === 'object' ? o.itemCats : {},
       cats: {
         expense: Array.isArray(o.cats?.expense) ? o.cats.expense : b.cats.expense,
         income: Array.isArray(o.cats?.income) ? o.cats.income : b.cats.income,
@@ -165,9 +166,37 @@
   /* ---------- money ---------- */
   const txIn = m => S.tx.filter(t => t.date.startsWith(m));
   const sum = (list, type) => list.filter(t => t.type === type).reduce((a, t) => a + t.amount, 0);
+  /* An expense with receipt items counts towards each item's category; anything left over goes to its own. */
+  function parts(t) {
+    const items = t.receipt?.items || [];
+    if (t.type !== 'expense' || !items.length) return [{ cat: t.cat, amount: t.amount }];
+    const total = items.reduce((a, i) => a + i.amount, 0);
+    const scale = total > t.amount ? t.amount / total : 1; // discounts: shrink items to fit the amount paid
+    const out = items.map(i => ({ cat: i.cat || t.cat, amount: Math.round(i.amount * scale) }));
+    const rest = t.amount - out.reduce((a, p) => a + p.amount, 0);
+    if (rest) out.push({ cat: t.cat, amount: rest });
+    return out;
+  }
+  const CAT_WORDS = {
+    Health: 'SAMPUN ZOBU ZIEPES VITAMIN TABLET IBUPROF PARACET PLAKST SHAMPOO TOOTH SOAP DEODOR KREMS CREAM',
+    Groceries: 'PIEN MAIZ SIER BANAN KAFIJ TEJA GALA DESA OLAS SVIEST JOGURT ABOL TOMAT GURK KARTUP CUKUR MILTI RISI MAKARON UDENS SULA VISTA ZIVS ZIVIS SALAT BIEZPIEN KEFIR KREJUM MILK BREAD CHEESE COFFEE TEA EGG BUTTER APPLE TOMATO POTATO SUGAR FLOUR RICE PASTA WATER JUICE CHICKEN FISH MEAT YOGHURT YOGURT FRUIT VEG',
+    Transport: 'BENZIN DIZEL DEGVIEL FUEL PETROL DIESEL BILETE TICKET PARKING STAVVIET',
+    'Eating out': 'PICA PIZZA BURGER KEBAB LATTE CAPPUC ESPRESSO PUSDIEN LUNCH MENU',
+    Shopping: 'KREKLS BIKSES KURPES ZEKES SHIRT SHOES SOCKS JEANS JACKET NOTEBOOK BOOK PAPERBACK GRAMAT',
+    Fun: 'ALUS VINS BEER WINE KINO CINEMA GAME SPELE',
+  };
+  const CAT_RE = Object.entries(CAT_WORDS).map(([cat, w]) => [cat, new RegExp('\\b(?:' + w.split(' ').join('|') + ')')]);
+  /* Category for a receipt item: what the user chose for it before, else a keyword guess, else '' (same as the entry). */
+  function guessCat(name) {
+    const known = S.itemCats[name.toLowerCase()];
+    if (known && S.cats.expense.includes(known)) return known;
+    const n = name.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase();
+    const hit = CAT_RE.find(([cat, re]) => S.cats.expense.includes(cat) && re.test(n));
+    return hit ? hit[0] : '';
+  }
   function byCategory(list) {
     const map = new Map();
-    list.filter(t => t.type === 'expense').forEach(t => map.set(t.cat, (map.get(t.cat) || 0) + t.amount));
+    list.filter(t => t.type === 'expense').forEach(t => parts(t).forEach(p => map.set(p.cat, (map.get(p.cat) || 0) + p.amount)));
     return [...map].map(([cat, amount]) => ({ cat, amount })).sort((a, b) => b.amount - a.amount);
   }
 
@@ -491,7 +520,7 @@
       ${cats('expense')}${cats('income')}
       <label class="field"><span>Note (optional)</span><input id="txNote" name="note" type="text" value="${esc(t.note)}" maxlength="80"></label>
       <label class="field"><span>Date</span><input id="txDate" name="date" type="date" value="${t.date}" required></label>
-      ${t.receipt ? receiptFields(t.receipt) : ''}
+      ${t.receipt ? receiptFields(t.receipt, sh.isNew) : ''}
       <div class="actions">
         ${sh.isNew ? '' : '<button type="button" class="btn danger" data-act="deleteTx">Delete</button>'}
         <button class="btn primary" type="submit">Save</button>
@@ -499,8 +528,10 @@
     </form>`;
   }
 
-  function receiptFields(r) {
+  const cents2 = c => c ? (c / 100).toFixed(2) : '';
+  function receiptFields(r, isNew) {
     const total = r.items.reduce((a, i) => a + i.amount, 0);
+    const catOptions = cur => `<option value="">Same as entry</option>` + [...new Set([...S.cats.expense, ...(cur ? [cur] : [])])].map(c => `<option ${c === cur ? 'selected' : ''}>${esc(c)}</option>`).join('');
     return `<div class="receipt">
       <h3>From the receipt</h3>
       <div class="two">
@@ -508,12 +539,27 @@
         <label class="field"><span>Paid by</span><select id="rcPay" name="rcPay">${['', 'Card', 'Cash'].map(p => `<option value="${p}" ${p === r.pay ? 'selected' : ''}>${p || 'Not set'}</option>`).join('')}</select></label>
       </div>
       <label class="field"><span>Address</span><input id="rcAddress" name="rcAddress" type="text" value="${esc(r.address)}" maxlength="80"></label>
+      <div class="two">
+        <label class="field"><span>Discount</span><input id="rcDiscount" class="num" name="rcDiscount" type="text" inputmode="decimal" placeholder="0.00" value="${cents2(r.discount)}"></label>
+        <label class="field"><span>Tax included</span><input id="rcTax" class="num" name="rcTax" type="text" inputmode="decimal" placeholder="0.00" value="${cents2(r.tax)}"></label>
+      </div>
       ${r.items.length ? `<div class="field"><span>Items (${r.items.length}), adding up to ${money(total)}</span>
-        <ul class="items">${r.items.map((it, i) => `<li data-item="${i}">
-          <input type="text" name="itemName" value="${esc(it.name)}" aria-label="Item name" maxlength="60">
-          <input type="text" class="num" name="itemAmount" inputmode="decimal" value="${(it.amount / 100).toFixed(2)}" aria-label="Item price">
-          <button type="button" class="icon-btn" data-act="dropItem" aria-label="Remove ${esc(it.name)}">${ICON.close}</button>
-        </li>`).join('')}</ul></div>` : '<p class="meta">No separate items were read from this receipt.</p>'}
+        <ul class="items">${r.items.map((it, i) => `<li class="item">
+          <div class="item-top">
+            <input type="text" name="itemName" value="${esc(it.name)}" aria-label="Item name" maxlength="60">
+            <button type="button" class="icon-btn" data-act="dropItem" aria-label="Remove ${esc(it.name)}">${ICON.close}</button>
+          </div>
+          <div class="item-nums">
+            <label><span>Qty</span><input type="text" name="itemQty" value="${it.qty ? esc(it.qty + (it.unit ? ' ' + it.unit : '')) : ''}" placeholder="1"></label>
+            <label><span>Each</span><input type="text" class="num" name="itemUnit" inputmode="decimal" value="${cents2(it.unitPrice)}" placeholder="–"></label>
+            <label><span>Total</span><input type="text" class="num" name="itemAmount" inputmode="decimal" value="${cents2(it.amount)}"></label>
+          </div>
+          <select name="itemCat" aria-label="Category for ${esc(it.name)}">${catOptions(it.cat)}</select>
+        </li>`).join('')}</ul></div>
+        ${isNew && r.items.length > 1 ? `<fieldset class="field"><legend>Save as</legend>
+          ${seg('split', [['one', 'One entry'], ['cat', 'Per category'], ['item', 'Per item']], 'one')}
+          <p class="meta">One entry keeps the receipt together and still counts each item under its own category in Insights. The other two create separate entries in the Money list.</p>
+        </fieldset>` : ''}` : '<p class="meta">No separate items were read from this receipt.</p>'}
     </div>`;
   }
 
@@ -618,7 +664,7 @@
           kind: 'tx', isNew: true, scan: r,
           tx: {
             id: uid(), type: 'expense', amount: r.amount || 0, cat: '', note: r.note, date: r.date || TODAY,
-            receipt: { time: r.time, address: r.address, pay: r.pay, items: r.items },
+            receipt: { time: r.time, address: r.address, pay: r.pay, discount: r.discount, tax: r.tax, items: r.items.map(it => ({ ...it, cat: guessCat(it.name) })) },
           },
         };
         renderSheet();
@@ -675,11 +721,45 @@
       if (t.receipt) {
         t.receipt = {
           time: f.rcTime.value, address: f.rcAddress.value.trim(), pay: f.rcPay.value,
-          items: [...f.querySelectorAll('.items li')].map(li => ({
-            name: li.querySelector('[name=itemName]').value.trim(),
-            amount: parseAmount(li.querySelector('[name=itemAmount]').value),
-          })).filter(i => i.name && i.amount),
+          discount: parseAmount(f.rcDiscount.value) || 0, tax: parseAmount(f.rcTax.value) || 0,
+          items: [...f.querySelectorAll('.items li')].map(li => {
+            const get = n => li.querySelector(`[name=${n}]`).value.trim();
+            const q = get('itemQty').match(/^(\d+(?:[.,]\d+)?)\s*(.*)$/);
+            return {
+              name: get('itemName'), amount: parseAmount(get('itemAmount')), cat: get('itemCat'),
+              qty: q ? parseFloat(q[1].replace(',', '.')) : null, unit: q ? q[2].slice(0, 8) : '', unitPrice: parseAmount(get('itemUnit')),
+            };
+          }).filter(i => i.name && i.amount),
         };
+        t.receipt.items.forEach(it => { if (it.cat) S.itemCats[it.name.toLowerCase()] = it.cat; });
+        const mode = f.split ? f.split.value : 'one';
+        if (mode !== 'one' && t.receipt.items.length > 1) {
+          const meta = { time: t.receipt.time, address: t.receipt.address, pay: t.receipt.pay };
+          let made = [];
+          if (mode === 'item') made = t.receipt.items.map(it => ({ cat: it.cat || t.cat, amount: it.amount, note: it.name, items: [it] }));
+          else t.receipt.items.forEach(it => {
+            const cat = it.cat || t.cat;
+            let e = made.find(x => x.cat === cat);
+            if (!e) made.push(e = { cat, amount: 0, note: t.note, items: [] });
+            e.amount += it.amount; e.items.push(it);
+          });
+          // keep the entries adding up to what was paid: discounts come off the largest, extras get their own line
+          const rest = t.amount - made.reduce((a, e) => a + e.amount, 0);
+          const biggest = made.reduce((a, e) => (e.amount > a.amount ? e : a));
+          if (rest < 0 && biggest.amount + rest > 0) biggest.amount += rest;
+          if (rest > 0) {
+            const own = mode === 'cat' && made.find(e => e.cat === t.cat);
+            if (own) own.amount += rest;
+            else made.push({ cat: t.cat, amount: rest, note: [t.note, '(rest of receipt)'].filter(Boolean).join(' '), items: [] });
+          }
+          made.forEach((e, k) => S.tx.push({
+            id: uid(), type: 'expense', cat: e.cat, amount: e.amount, note: e.note, date: t.date,
+            receipt: { ...meta, discount: k ? 0 : t.receipt.discount, tax: k ? 0 : t.receipt.tax, items: e.items.map(it => ({ ...it, cat: '' })) },
+          }));
+          ui.month = t.date.slice(0, 7);
+          closeSheet(); touch(); toast(`Saved as ${made.length} entries`);
+          return;
+        }
       }
       const i = S.tx.findIndex(x => x.id === t.id);
       if (i >= 0) S.tx[i] = t; else S.tx.push(t);
