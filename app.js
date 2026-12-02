@@ -1,0 +1,648 @@
+/* Daybook — daily tasks and personal money tracking.
+   All data lives in this browser's localStorage. No server, no account. */
+(() => {
+  'use strict';
+
+  const KEY = 'daybook.v1';
+  const PREVIEW = !!window.DAYBOOK_PREVIEW; // set by the hosted preview page
+  const DEFAULT_CATS = {
+    expense: ['Groceries', 'Housing', 'Transport', 'Eating out', 'Bills', 'Health', 'Shopping', 'Fun', 'Other'],
+    income: ['Salary', 'Freelance', 'Gift', 'Other'],
+  };
+  const CURRENCIES = ['EUR', 'USD', 'GBP', 'CHF', 'SEK', 'NOK', 'DKK', 'PLN', 'CZK', 'CAD', 'AUD', 'JPY'];
+  const WEEK = [1, 2, 3, 4, 5, 6, 0]; // Monday first, values are Date#getDay()
+  const DAY_SHORT = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+
+  /* ---------- dates ---------- */
+  const pad = n => String(n).padStart(2, '0');
+  const iso = d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  const parse = s => { const [y, m, d] = s.split('-').map(Number); return new Date(y, m - 1, d || 1); };
+  const addDays = (s, n) => { const d = parse(s); d.setDate(d.getDate() + n); return iso(d); };
+  const addMonths = (m, n) => { const d = parse(m + '-01'); d.setMonth(d.getMonth() + n); return iso(d).slice(0, 7); };
+  const daysIn = m => { const d = parse(m + '-01'); return new Date(d.getFullYear(), d.getMonth() + 1, 0).getDate(); };
+  const dfmt = (s, o) => new Intl.DateTimeFormat('en-GB', o).format(parse(s));
+  const monthName = (m, o = { month: 'long', year: 'numeric' }) => dfmt(m + '-01', o);
+  let TODAY = iso(new Date());
+
+  /* ---------- small helpers ---------- */
+  const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+  const $ = s => document.querySelector(s);
+
+  function money(cents, opts = {}) {
+    const v = cents / 100;
+    try {
+      return new Intl.NumberFormat(undefined, {
+        style: 'currency', currency: S.currency,
+        ...(opts.compact ? { notation: 'compact', maximumFractionDigits: 2 } : {}),
+        ...(opts.signed ? { signDisplay: 'exceptZero' } : {}),
+      }).format(v);
+    } catch (e) {
+      return (opts.signed && v > 0 ? '+' : '') + v.toFixed(2) + ' ' + S.currency;
+    }
+  }
+  function parseAmount(str) {
+    const n = parseFloat(String(str).replace(/\s/g, '').replace(',', '.'));
+    return Number.isFinite(n) && n > 0 ? Math.round(n * 100) : null;
+  }
+
+  /* ---------- state ---------- */
+  function blank() {
+    return {
+      v: 1, currency: 'EUR', sample: false,
+      tasks: [], done: {}, tx: [],
+      cats: { expense: [...DEFAULT_CATS.expense], income: [...DEFAULT_CATS.income] },
+    };
+  }
+  function normalise(o) {
+    const b = blank();
+    if (!o || typeof o !== 'object' || !Array.isArray(o.tasks) || !Array.isArray(o.tx)) throw new Error('Not a Daybook backup');
+    return {
+      ...b, ...o,
+      done: o.done && typeof o.done === 'object' ? o.done : {},
+      cats: {
+        expense: Array.isArray(o.cats?.expense) ? o.cats.expense : b.cats.expense,
+        income: Array.isArray(o.cats?.income) ? o.cats.income : b.cats.income,
+      },
+    };
+  }
+  function sampleState() {
+    const s = blank();
+    s.sample = true;
+    let seed = 11;
+    const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+    const between = (a, b) => Math.round((a + rnd() * (b - a)) * 100);
+    const start = addDays(TODAY, -21);
+    const mk = (title, repeat, extra = {}) => ({ id: uid(), title, repeat, days: [], start, date: TODAY, doneOn: null, ...extra });
+    s.tasks = [
+      mk('Plan the day', 'weekdays'),
+      mk('30 minute walk', 'daily'),
+      mk('Log today’s spending', 'daily'),
+      mk('Water the plants', 'custom', { days: [1, 4] }),
+      mk('Pay the phone bill', 'once'),
+    ];
+    for (let i = 1; i <= 6; i++) {
+      const d = addDays(TODAY, -i);
+      s.done[d] = s.tasks.filter(t => t.repeat !== 'once' && rnd() > 0.25).map(t => t.id);
+    }
+    s.done[TODAY] = [s.tasks[0].id];
+    const thisMonth = TODAY.slice(0, 7);
+    const add = (m, day, type, cat, amount, note = '') => {
+      const date = `${m}-${pad(Math.min(day, daysIn(m)))}`;
+      if (date <= TODAY) s.tx.push({ id: uid(), type, cat, amount, note, date });
+    };
+    for (let back = 5; back >= 0; back--) {
+      const m = addMonths(thisMonth, -back);
+      add(m, 1, 'income', 'Salary', 215000, 'Monthly pay');
+      if (rnd() > 0.6) add(m, 18, 'income', 'Freelance', between(120, 380), 'Side project');
+      add(m, 2, 'expense', 'Housing', 72000, 'Rent');
+      add(m, 3, 'expense', 'Transport', 4500, 'Monthly pass');
+      add(m, 6, 'expense', 'Bills', between(58, 112), 'Electricity and internet');
+      for (let d = 1; d <= 28; d += 3) add(m, d + Math.floor(rnd() * 2), 'expense', 'Groceries', between(16, 62));
+      for (let d = 4; d <= 28; d += 6) add(m, d, 'expense', 'Eating out', between(9, 38), rnd() > 0.5 ? 'Lunch' : 'Dinner');
+      add(m, 12, 'expense', 'Fun', between(12, 45), 'Cinema');
+      add(m, 22, 'expense', 'Fun', between(15, 60), 'Concert');
+      add(m, 15, 'expense', 'Shopping', between(25, 140), 'Clothes');
+      if (rnd() > 0.5) add(m, 20, 'expense', 'Health', between(12, 55), 'Pharmacy');
+    }
+    return s;
+  }
+  function load() {
+    try {
+      const raw = localStorage.getItem(KEY);
+      if (raw) return normalise(JSON.parse(raw));
+    } catch (e) { /* fall through to a fresh start */ }
+    return sampleState();
+  }
+  function save() {
+    try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) { toast('Could not save. Storage is full or blocked.'); }
+  }
+
+  let S = load();
+  const ui = { tab: 'today', day: TODAY, month: TODAY.slice(0, 7), sheet: null, armed: false };
+
+  /* ---------- tasks ---------- */
+  function tasksFor(d) {
+    return S.tasks.filter(t => {
+      if (t.repeat === 'once') {
+        if (t.doneOn) return t.doneOn === d;
+        return t.date === d || (d === TODAY && t.date < d);
+      }
+      if (d < t.start) return false;
+      const wd = parse(d).getDay();
+      return t.repeat === 'daily'
+        || (t.repeat === 'weekdays' && wd >= 1 && wd <= 5)
+        || (t.repeat === 'custom' && t.days.includes(wd));
+    });
+  }
+  const isDone = (t, d) => t.repeat === 'once' ? !!t.doneOn : (S.done[d] || []).includes(t.id);
+  function toggleTask(id, d) {
+    const t = S.tasks.find(x => x.id === id);
+    if (!t) return;
+    if (t.repeat === 'once') t.doneOn = t.doneOn ? null : d;
+    else {
+      const list = S.done[d] || (S.done[d] = []);
+      const i = list.indexOf(id);
+      if (i >= 0) list.splice(i, 1); else list.push(id);
+      if (!list.length) delete S.done[d];
+    }
+    save();
+  }
+  function repeatLabel(t) {
+    if (t.repeat === 'daily') return 'Every day';
+    if (t.repeat === 'weekdays') return 'Weekdays';
+    if (t.repeat === 'custom') return WEEK.filter(d => t.days.includes(d)).map(d => DAY_SHORT[d]).join(', ') || 'No days picked';
+    return '';
+  }
+  function dayStatus(d) {
+    const list = tasksFor(d);
+    if (!list.length) return 'none';
+    const n = list.filter(t => isDone(t, d)).length;
+    return n === list.length ? 'all' : n ? 'some' : 'zero';
+  }
+
+  /* ---------- money ---------- */
+  const txIn = m => S.tx.filter(t => t.date.startsWith(m));
+  const sum = (list, type) => list.filter(t => t.type === type).reduce((a, t) => a + t.amount, 0);
+  function byCategory(list) {
+    const map = new Map();
+    list.filter(t => t.type === 'expense').forEach(t => map.set(t.cat, (map.get(t.cat) || 0) + t.amount));
+    return [...map].map(([cat, amount]) => ({ cat, amount })).sort((a, b) => b.amount - a.amount);
+  }
+
+  /* ---------- icons ---------- */
+  const svg = (d, extra = '') => `<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" ${extra}>${d}</svg>`;
+  const ICON = {
+    today: svg('<rect x="4" y="5" width="16" height="15" rx="3"/><path d="M8 3v4M16 3v4M8.5 13l2.5 2.5 4.5-5"/>'),
+    money: svg('<rect x="3" y="6" width="18" height="13" rx="3"/><path d="M3 10h18M15.5 14.5h2"/>'),
+    insights: svg('<path d="M5 20V11M12 20V4M19 20v-6"/>'),
+    settings: svg('<path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/>'),
+    prev: svg('<path d="M14.5 6l-6 6 6 6"/>'),
+    next: svg('<path d="M9.5 6l6 6-6 6"/>'),
+    more: svg('<circle cx="6" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="18" cy="12" r="1"/>'),
+    close: svg('<path d="M6 6l12 12M18 6L6 18"/>'),
+  };
+
+  /* ---------- views ---------- */
+  function sampleBanner() {
+    if (!S.sample) return '';
+    return `<aside class="banner">
+      <p><strong>Example data.</strong> These tasks and amounts are made up so you can see how things look.${PREVIEW ? ' This preview may not keep what you enter.' : ''}</p>
+      <button class="btn small" data-act="startFresh">Start fresh</button>
+    </aside>`;
+  }
+
+  function viewToday() {
+    const d = ui.day;
+    const date = parse(d);
+    const monday = addDays(d, -((date.getDay() + 6) % 7));
+    const list = tasksFor(d);
+    const done = list.filter(t => isDone(t, d));
+    const sorted = [...list.filter(t => !isDone(t, d)), ...done];
+    const pct = list.length ? Math.round(done.length / list.length * 100) : 0;
+    const rel = d === TODAY ? 'Today' : d === addDays(TODAY, 1) ? 'Tomorrow' : d === addDays(TODAY, -1) ? 'Yesterday' : dfmt(d, { weekday: 'long' });
+
+    const week = WEEK.map((_, i) => {
+      const x = addDays(monday, i);
+      const st = dayStatus(x);
+      const stText = { all: 'all done', some: 'partly done', zero: 'nothing done yet', none: 'no tasks' }[st];
+      return `<button class="day ${x === d ? 'is-sel' : ''} ${x === TODAY ? 'is-today' : ''}" data-act="setDay" data-day="${x}"
+        aria-label="${esc(dfmt(x, { weekday: 'long', day: 'numeric', month: 'long' }))}, ${stText}" ${x === d ? 'aria-current="date"' : ''}>
+        <span class="day-name">${DAY_SHORT[parse(x).getDay()][0]}</span>
+        <span class="day-num">${parse(x).getDate()}</span>
+        <span class="mark mark-${st}"></span>
+      </button>`;
+    }).join('');
+
+    const items = sorted.map(t => {
+      const dn = isDone(t, d);
+      const carried = t.repeat === 'once' && !t.doneOn && t.date < d;
+      const meta = carried ? `Left over from ${dfmt(t.date, { weekday: 'short', day: 'numeric', month: 'short' })}` : repeatLabel(t);
+      return `<li class="task ${dn ? 'is-done' : ''}">
+        <label class="task-main">
+          <input type="checkbox" data-change="toggleTask" data-id="${t.id}" ${dn ? 'checked' : ''}>
+          <span class="box" aria-hidden="true"></span>
+          <span class="task-text"><span class="task-title">${esc(t.title)}</span>${meta ? `<span class="meta">${esc(meta)}</span>` : ''}</span>
+        </label>
+        <button class="icon-btn" data-act="editTask" data-id="${t.id}" aria-label="Edit ${esc(t.title)}">${ICON.more}</button>
+      </li>`;
+    }).join('');
+
+    return `
+    <header class="top">
+      <div><p class="eyebrow">${esc(rel)}</p><h1>${esc(dfmt(d, { day: 'numeric', month: 'long' }))}</h1></div>
+      ${d !== TODAY ? '<button class="btn small" data-act="goToday">Back to today</button>' : ''}
+    </header>
+    ${sampleBanner()}
+    <nav class="weekbar" aria-label="Pick a day">
+      <button class="icon-btn" data-act="shiftDay" data-n="-7" aria-label="Previous week">${ICON.prev}</button>
+      <div class="week">${week}</div>
+      <button class="icon-btn" data-act="shiftDay" data-n="7" aria-label="Next week">${ICON.next}</button>
+    </nav>
+    <section class="card">
+      ${list.length ? `<div class="progress">
+        <p><strong>${done.length} of ${list.length}</strong> done</p>
+        <div class="bar" role="img" aria-label="${pct}% done"><span style="width:${pct}%"></span></div>
+      </div>
+      <ul class="tasks">${items}</ul>` : `<p class="empty">Nothing planned for this day. Add the first task below.</p>`}
+      <form class="quick" data-form="quickAdd" autocomplete="off">
+        <input id="quickTitle" name="title" type="text" placeholder="Add a task" aria-label="New task" maxlength="120" enterkeyhint="done">
+        <select id="quickRepeat" name="repeat" aria-label="How often">
+          <option value="once">This day only</option>
+          <option value="daily">Every day</option>
+          <option value="weekdays">Weekdays</option>
+          <option value="custom">Pick days…</option>
+        </select>
+        <button class="btn primary" type="submit">Add</button>
+      </form>
+    </section>`;
+  }
+
+  function monthNav(title) {
+    return `<header class="top">
+      <div><p class="eyebrow">${title}</p><h1>${esc(monthName(ui.month))}</h1></div>
+      <div class="pager">
+        <button class="icon-btn" data-act="shiftMonth" data-n="-1" aria-label="Previous month">${ICON.prev}</button>
+        <button class="icon-btn" data-act="shiftMonth" data-n="1" aria-label="Next month">${ICON.next}</button>
+      </div>
+    </header>`;
+  }
+
+  function viewMoney() {
+    const list = txIn(ui.month);
+    const inc = sum(list, 'income'), exp = sum(list, 'expense');
+    const days = [...new Set(list.map(t => t.date))].sort().reverse();
+    const groups = days.map(day => {
+      const rows = list.filter(t => t.date === day);
+      const net = sum(rows, 'income') - sum(rows, 'expense');
+      return `<section class="daygroup">
+        <h3><span>${esc(dfmt(day, { weekday: 'short', day: 'numeric', month: 'short' }))}</span><span class="num">${money(net, { signed: true })}</span></h3>
+        <ul class="rows">${rows.map(t => `<li><button class="row" data-act="editTx" data-id="${t.id}">
+          <span class="row-text"><span>${esc(t.cat)}</span>${t.note ? `<span class="meta">${esc(t.note)}</span>` : ''}</span>
+          <span class="num ${t.type === 'income' ? 'is-income' : ''}">${money(t.type === 'income' ? t.amount : -t.amount, { signed: true })}</span>
+        </button></li>`).join('')}</ul>
+      </section>`;
+    }).join('');
+
+    return `${monthNav('Money')}
+    ${sampleBanner()}
+    <section class="card balance">
+      <p class="label">Left this month</p>
+      <p class="figure num">${money(inc - exp)}</p>
+      <dl class="pair">
+        <div><dt>Income</dt><dd class="num">${money(inc)}</dd></div>
+        <div><dt>Spent</dt><dd class="num">${money(exp)}</dd></div>
+      </dl>
+    </section>
+    <div class="actions">
+      <button class="btn primary" data-act="newTx" data-type="expense">Add expense</button>
+      <button class="btn" data-act="newTx" data-type="income">Add income</button>
+    </div>
+    ${groups || `<p class="empty">No entries in ${esc(monthName(ui.month, { month: 'long' }))} yet.</p>`}`;
+  }
+
+  /* --- charts --- */
+  function niceMax(v) {
+    const p = Math.pow(10, Math.floor(Math.log10(v)));
+    const n = v / p;
+    return (n <= 1 ? 1 : n <= 2 ? 2 : n <= 2.5 ? 2.5 : n <= 5 ? 5 : 10) * p;
+  }
+  function topRounded(x, y, w, h) {
+    const r = Math.min(4, w / 2, h);
+    return `M${x},${y + h}V${y + r}a${r},${r} 0 0 1 ${r},${-r}h${w - 2 * r}a${r},${r} 0 0 1 ${r},${r}V${y + h}Z`;
+  }
+  function trendChart(months) {
+    const W = 340, H = 176, L = 44, R = 4, T = 10, B = 26;
+    const pw = W - L - R, ph = H - T - B;
+    const max = niceMax(Math.max(100, ...months.flatMap(m => [m.inc, m.exp])));
+    const y = v => T + ph - (v / max) * ph;
+    const band = pw / months.length, bw = 13;
+    const grid = [0, max / 2, max].map(v => `
+      <line x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}" class="grid ${v === 0 ? 'base' : ''}"/>
+      <text x="${L - 6}" y="${y(v) + 4}" text-anchor="end" class="tick">${esc(money(v, { compact: true }))}</text>`).join('');
+    const cols = months.map((m, i) => {
+      const cx = L + i * band + band / 2;
+      const sel = m.key === ui.month;
+      const tip = `${monthName(m.key)}: income ${money(m.inc)}, spent ${money(m.exp)}`;
+      return `<g class="col ${sel ? 'is-sel' : ''}" data-act="setMonth" data-month="${m.key}" role="button" tabindex="0" aria-label="${esc(tip)}">
+        <title>${esc(tip)}</title>
+        <rect x="${cx - band / 2 + 1}" y="${T - 4}" width="${band - 2}" height="${ph + B + 2}" rx="6" class="hit"/>
+        ${m.inc ? `<path d="${topRounded(cx - bw - 1, y(m.inc), bw, y(0) - y(m.inc))}" class="s-income"/>` : ''}
+        ${m.exp ? `<path d="${topRounded(cx + 1, y(m.exp), bw, y(0) - y(m.exp))}" class="s-spend"/>` : ''}
+        <text x="${cx}" y="${H - 8}" text-anchor="middle" class="tick xlab">${esc(monthName(m.key, { month: 'short' }))}</text>
+      </g>`;
+    }).join('');
+    return `<svg class="chart" viewBox="0 0 ${W} ${H}" role="group" aria-label="Income and spending for the last six months">${grid}${cols}</svg>`;
+  }
+
+  function viewInsights() {
+    const m = ui.month;
+    const list = txIn(m);
+    const inc = sum(list, 'income'), exp = sum(list, 'expense');
+    const prev = addMonths(m, -1), prevExp = sum(txIn(prev), 'expense');
+    const nowM = TODAY.slice(0, 7);
+    const elapsed = m === nowM ? parse(TODAY).getDate() : m < nowM ? daysIn(m) : 0;
+    const cats = byCategory(list);
+    const top = list.filter(t => t.type === 'expense').sort((a, b) => b.amount - a.amount).slice(0, 5);
+
+    let compare = 'No spending last month to compare with';
+    if (prevExp > 0 && exp > 0) {
+      const diff = Math.round((exp - prevExp) / prevExp * 100);
+      const pm = monthName(prev, { month: 'long' });
+      compare = diff === 0 ? `Same as ${pm}` : `${diff > 0 ? '▲' : '▼'} ${Math.abs(diff)}% ${diff > 0 ? 'more' : 'less'} than ${pm}`;
+    }
+    const kept = inc > 0 ? Math.round((inc - exp) / inc * 100) : null;
+
+    const end = (m > nowM || m < addMonths(nowM, -5)) ? m : nowM;
+    const months = [5, 4, 3, 2, 1, 0].map(b => {
+      const key = addMonths(end, -b), l = txIn(key);
+      return { key, inc: sum(l, 'income'), exp: sum(l, 'expense') };
+    });
+    const selM = months.find(x => x.key === m);
+    const maxCat = cats.length ? cats[0].amount : 1;
+
+    return `${monthNav('Insights')}
+    ${sampleBanner()}
+    <section class="card">
+      <dl class="stats">
+        <div><dt>Spent</dt><dd class="num">${money(exp)}</dd><dd class="meta">${esc(compare)}</dd></div>
+        <div><dt>Per day</dt><dd class="num">${elapsed ? money(Math.round(exp / elapsed)) : '–'}</dd><dd class="meta">${elapsed ? `over ${elapsed} day${elapsed > 1 ? 's' : ''}` : 'month has not started'}</dd></div>
+        <div><dt>Kept</dt><dd class="num">${kept === null ? '–' : kept + '%'}</dd><dd class="meta">${kept === null ? 'no income logged' : 'of income'}</dd></div>
+      </dl>
+    </section>
+    <section class="card">
+      <h2>Where it went</h2>
+      ${cats.length ? `<ul class="catbars">${cats.map(c => `<li>
+        <div class="cat-head"><span>${esc(c.cat)}</span><span class="num">${money(c.amount)} <span class="meta">${Math.round(c.amount / exp * 100)}%</span></span></div>
+        <div class="track"><span style="width:${Math.max(1.5, c.amount / maxCat * 100)}%"></span></div>
+      </li>`).join('')}</ul>` : `<p class="empty">No expenses in ${esc(monthName(m, { month: 'long' }))}.</p>`}
+    </section>
+    <section class="card">
+      <h2>Six months</h2>
+      <p class="legend"><span><i class="sw s-income"></i>Income</span><span><i class="sw s-spend"></i>Spent</span></p>
+      ${trendChart(months)}
+      ${selM ? `<p class="readout"><strong>${esc(monthName(m, { month: 'long' }))}</strong> Income ${money(selM.inc)}, spent ${money(selM.exp)}, ${selM.inc - selM.exp >= 0 ? 'left' : 'short by'} ${money(Math.abs(selM.inc - selM.exp))}.</p>` : ''}
+      <p class="meta">Tap a month to look at it.</p>
+      <details><summary>Show as a table</summary>
+        <div class="tablewrap"><table><thead><tr><th>Month</th><th>Income</th><th>Spent</th><th>Left</th></tr></thead>
+        <tbody>${months.map(x => `<tr><td>${esc(monthName(x.key, { month: 'short', year: '2-digit' }))}</td><td class="num">${money(x.inc)}</td><td class="num">${money(x.exp)}</td><td class="num">${money(x.inc - x.exp)}</td></tr>`).join('')}</tbody></table></div>
+      </details>
+    </section>
+    ${top.length ? `<section class="card">
+      <h2>Biggest expenses</h2>
+      <ul class="rows">${top.map(t => `<li><button class="row" data-act="editTx" data-id="${t.id}">
+        <span class="row-text"><span>${esc(t.note || t.cat)}</span><span class="meta">${esc(t.cat)} · ${esc(dfmt(t.date, { day: 'numeric', month: 'short' }))}</span></span>
+        <span class="num">${money(t.amount)}</span>
+      </button></li>`).join('')}</ul>
+    </section>` : ''}`;
+  }
+
+  function viewSettings() {
+    const catList = type => `<ul class="chips">${S.cats[type].map(c => `<li class="chip static">${esc(c)}<button data-act="delCat" data-type="${type}" data-cat="${esc(c)}" aria-label="Remove ${esc(c)}">${ICON.close}</button></li>`).join('')}</ul>
+      <form class="quick" data-form="addCat" data-type="${type}" autocomplete="off">
+        <input id="newCat-${type}" name="name" type="text" placeholder="New category" aria-label="New ${type} category" maxlength="30">
+        <button class="btn" type="submit">Add</button>
+      </form>`;
+    const standalone = window.navigator.standalone || window.matchMedia('(display-mode: standalone)').matches;
+    const codes = CURRENCIES.includes(S.currency) ? CURRENCIES : [S.currency, ...CURRENCIES];
+    return `<header class="top"><div><p class="eyebrow">Daybook</p><h1>Settings</h1></div></header>
+    ${sampleBanner()}
+    <section class="card">
+      <h2>Currency</h2>
+      <select id="currency" data-change="setCurrency" aria-label="Currency">${codes.map(c => `<option ${c === S.currency ? 'selected' : ''}>${c}</option>`).join('')}</select>
+    </section>
+    <section class="card"><h2>Expense categories</h2>${catList('expense')}</section>
+    <section class="card"><h2>Income categories</h2>${catList('income')}</section>
+    <section class="card">
+      <h2>Backup</h2>
+      <p class="meta">Everything is stored on this device only. Save a backup now and then, and before changing phones.</p>
+      <div class="actions wrap">
+        ${PREVIEW ? '' : '<button class="btn" data-act="exportFile">Save backup file</button>'}
+        <button class="btn" data-act="copyBackup">Copy backup</button>
+        <label class="btn">Restore from file<input id="restoreFile" type="file" accept="application/json,.json" data-change="restore" hidden></label>
+      </div>
+    </section>
+    ${!standalone && !PREVIEW ? `<section class="card">
+      <h2>Put it on your home screen</h2>
+      <ol class="steps"><li>Open this page in Safari.</li><li>Tap the Share button.</li><li>Choose <strong>Add to Home Screen</strong>.</li></ol>
+      <p class="meta">It then opens full screen like any other app and works without internet.</p>
+    </section>` : ''}
+    <section class="card">
+      <h2>Erase everything</h2>
+      <p class="meta">Removes all tasks, entries and categories from this device. This cannot be undone.</p>
+      <button class="btn danger" data-act="erase">${ui.armed ? 'Tap again to erase' : 'Erase all data'}</button>
+    </section>`;
+  }
+
+  /* ---------- sheets ---------- */
+  const seg = (name, opts, cur) => `<div class="seg">${opts.map(([v, l]) => `<label><input type="radio" name="${name}" value="${v}" ${v === cur ? 'checked' : ''}><span>${l}</span></label>`).join('')}</div>`;
+
+  function sheetTask(sh) {
+    const t = sh.task;
+    return `<form class="sheet-body" data-form="task">
+      <header><h2>${sh.isNew ? 'New task' : 'Edit task'}</h2><button type="button" class="icon-btn" data-act="closeSheet" aria-label="Close">${ICON.close}</button></header>
+      <label class="field"><span>Task</span><input id="taskTitle" name="title" type="text" value="${esc(t.title)}" maxlength="120" required></label>
+      <fieldset class="field"><legend>Repeats</legend>
+        ${seg('repeat', [['once', 'Once'], ['daily', 'Daily'], ['weekdays', 'Weekdays'], ['custom', 'Pick days']], t.repeat)}
+      </fieldset>
+      <fieldset class="field" id="taskDays" ${t.repeat === 'custom' ? '' : 'hidden'}><legend>On these days</legend>
+        <div class="chips">${WEEK.map(d => `<label class="chip"><input type="checkbox" name="days" value="${d}" ${t.days.includes(d) ? 'checked' : ''}><span>${DAY_SHORT[d]}</span></label>`).join('')}</div>
+      </fieldset>
+      <div class="actions">
+        ${sh.isNew ? '' : '<button type="button" class="btn danger" data-act="deleteTask">Delete</button>'}
+        <button class="btn primary" type="submit">Save</button>
+      </div>
+    </form>`;
+  }
+  function sheetTx(sh) {
+    const t = sh.tx;
+    const cats = type => {
+      const list = S.cats[type].includes(t.cat) || t.type !== type || !t.cat ? S.cats[type] : [t.cat, ...S.cats[type]];
+      const cur = t.type === type && t.cat ? t.cat : list[0];
+      return `<fieldset class="field" id="cats-${type}" ${t.type === type ? '' : 'hidden'}><legend>Category</legend>
+        <div class="chips">${list.map(c => `<label class="chip"><input type="radio" name="cat-${type}" value="${esc(c)}" ${c === cur ? 'checked' : ''}><span>${esc(c)}</span></label>`).join('')}</div>
+      </fieldset>`;
+    };
+    return `<form class="sheet-body" data-form="tx">
+      <header><h2>${sh.isNew ? 'New entry' : 'Edit entry'}</h2><button type="button" class="icon-btn" data-act="closeSheet" aria-label="Close">${ICON.close}</button></header>
+      ${seg('type', [['expense', 'Expense'], ['income', 'Income']], t.type)}
+      <label class="field"><span>Amount (${esc(S.currency)})</span><input id="txAmount" class="amount num" name="amount" type="text" inputmode="decimal" placeholder="0.00" value="${t.amount ? (t.amount / 100).toFixed(2) : ''}" required></label>
+      <p class="error" id="txError" hidden>Enter an amount above zero, like 12.50.</p>
+      ${cats('expense')}${cats('income')}
+      <label class="field"><span>Note (optional)</span><input id="txNote" name="note" type="text" value="${esc(t.note)}" maxlength="80"></label>
+      <label class="field"><span>Date</span><input id="txDate" name="date" type="date" value="${t.date}" required></label>
+      <div class="actions">
+        ${sh.isNew ? '' : '<button type="button" class="btn danger" data-act="deleteTx">Delete</button>'}
+        <button class="btn primary" type="submit">Save</button>
+      </div>
+    </form>`;
+  }
+
+  /* ---------- render ---------- */
+  const TABS = [['today', 'Today'], ['money', 'Money'], ['insights', 'Insights'], ['settings', 'Settings']];
+  const VIEWS = { today: viewToday, money: viewMoney, insights: viewInsights, settings: viewSettings };
+
+  function render() {
+    $('#view').innerHTML = VIEWS[ui.tab]();
+    $('#tabs').innerHTML = TABS.map(([k, l]) => `<button class="tab ${k === ui.tab ? 'is-on' : ''}" data-act="tab" data-tab="${k}" ${k === ui.tab ? 'aria-current="page"' : ''}>${ICON[k]}<span>${l}</span></button>`).join('');
+  }
+  function renderSheet() {
+    const el = $('#sheet');
+    if (!ui.sheet) { el.hidden = true; el.innerHTML = ''; return; }
+    el.innerHTML = `<div class="sheet" role="dialog" aria-modal="true">${ui.sheet.kind === 'task' ? sheetTask(ui.sheet) : sheetTx(ui.sheet)}</div>`;
+    el.hidden = false;
+    const first = el.querySelector(ui.sheet.kind === 'task' ? '#taskTitle' : '#txAmount');
+    if (first && ui.sheet.isNew) first.focus();
+  }
+  let toastTimer;
+  function toast(msg) {
+    const el = $('#toast');
+    el.textContent = msg; el.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { el.hidden = true; }, 2600);
+  }
+  const closeSheet = () => { ui.sheet = null; renderSheet(); };
+  const touch = () => { save(); render(); };
+
+  /* ---------- actions ---------- */
+  function openTaskSheet(task, isNew) { ui.sheet = { kind: 'task', isNew, task }; renderSheet(); }
+  const backupText = () => JSON.stringify(S, null, 1);
+
+  const ACT = {
+    tab: el => { ui.tab = el.dataset.tab; ui.armed = false; render(); window.scrollTo(0, 0); },
+    setDay: el => { ui.day = el.dataset.day; render(); },
+    shiftDay: el => { ui.day = addDays(ui.day, +el.dataset.n); render(); },
+    goToday: () => { ui.day = TODAY; render(); },
+    shiftMonth: el => { ui.month = addMonths(ui.month, +el.dataset.n); render(); },
+    setMonth: el => { ui.month = el.dataset.month; render(); },
+    startFresh: () => { S = blank(); touch(); toast('Example data removed'); },
+    editTask: el => { const t = S.tasks.find(x => x.id === el.dataset.id); if (t) openTaskSheet({ ...t, days: [...t.days] }, false); },
+    deleteTask: () => {
+      const id = ui.sheet.task.id;
+      S.tasks = S.tasks.filter(t => t.id !== id);
+      Object.keys(S.done).forEach(d => { S.done[d] = S.done[d].filter(x => x !== id); if (!S.done[d].length) delete S.done[d]; });
+      closeSheet(); touch(); toast('Task deleted');
+    },
+    newTx: el => {
+      const date = ui.month === TODAY.slice(0, 7) ? TODAY : ui.month + '-01';
+      ui.sheet = { kind: 'tx', isNew: true, tx: { id: uid(), type: el.dataset.type, amount: 0, cat: '', note: '', date } };
+      renderSheet();
+    },
+    editTx: el => { const t = S.tx.find(x => x.id === el.dataset.id); if (t) { ui.sheet = { kind: 'tx', isNew: false, tx: { ...t } }; renderSheet(); } },
+    deleteTx: () => { const id = ui.sheet.tx.id; S.tx = S.tx.filter(t => t.id !== id); closeSheet(); touch(); toast('Entry deleted'); },
+    closeSheet,
+    delCat: el => { const { type, cat } = el.dataset; S.cats[type] = S.cats[type].filter(c => c !== cat); touch(); },
+    erase: () => {
+      if (!ui.armed) { ui.armed = true; render(); return; }
+      ui.armed = false; S = blank(); touch(); toast('All data erased');
+    },
+    copyBackup: async () => {
+      try { await navigator.clipboard.writeText(backupText()); toast('Backup copied. Paste it somewhere safe.'); }
+      catch (e) { toast('Copying is blocked here. Use Save backup file instead.'); }
+    },
+    exportFile: async () => {
+      const name = `daybook-backup-${TODAY}.json`, text = backupText();
+      try {
+        const file = new File([text], name, { type: 'application/json' });
+        if (navigator.canShare && navigator.canShare({ files: [file] })) { await navigator.share({ files: [file] }); return; }
+      } catch (e) { if (e.name === 'AbortError') return; }
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
+      a.download = name; a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+    },
+  };
+
+  const CHANGE = {
+    toggleTask: el => { toggleTask(el.dataset.id, ui.day); render(); },
+    setCurrency: el => { S.currency = el.value; touch(); },
+    restore: el => {
+      const file = el.files && el.files[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        try { S = normalise(JSON.parse(reader.result)); S.sample = false; touch(); toast('Backup restored'); }
+        catch (e) { toast('That file is not a Daybook backup.'); }
+      };
+      reader.readAsText(file);
+    },
+  };
+
+  const FORMS = {
+    quickAdd: f => {
+      const title = f.title.value.trim(), repeat = f.repeat.value;
+      if (!title) { f.title.focus(); return; }
+      const task = { id: uid(), title, repeat, days: [], start: ui.day, date: ui.day, doneOn: null };
+      if (repeat === 'custom') { task.days = [parse(ui.day).getDay()]; openTaskSheet(task, true); return; }
+      S.tasks.push(task); touch();
+      $('#quickTitle').focus();
+    },
+    task: f => {
+      const t = ui.sheet.task;
+      const title = f.title.value.trim();
+      if (!title) return;
+      t.title = title;
+      t.repeat = f.repeat.value;
+      t.days = [...f.querySelectorAll('[name=days]:checked')].map(i => +i.value);
+      if (t.repeat === 'custom' && !t.days.length) { toast('Pick at least one day.'); return; }
+      if (t.repeat !== 'once') t.doneOn = null;
+      const i = S.tasks.findIndex(x => x.id === t.id);
+      if (i >= 0) S.tasks[i] = t; else S.tasks.push(t);
+      closeSheet(); touch();
+    },
+    tx: f => {
+      const t = ui.sheet.tx;
+      const amount = parseAmount(f.amount.value);
+      if (!amount) { $('#txError').hidden = false; f.amount.focus(); return; }
+      t.type = f.type.value;
+      t.amount = amount;
+      t.cat = (f.querySelector(`[name="cat-${t.type}"]:checked`) || {}).value || 'Other';
+      t.note = f.note.value.trim();
+      t.date = f.date.value || TODAY;
+      const i = S.tx.findIndex(x => x.id === t.id);
+      if (i >= 0) S.tx[i] = t; else S.tx.push(t);
+      ui.month = t.date.slice(0, 7);
+      closeSheet(); touch();
+    },
+    addCat: f => {
+      const name = f.name.value.trim(), type = f.dataset.type;
+      if (!name) return;
+      if (S.cats[type].some(c => c.toLowerCase() === name.toLowerCase())) { toast('That category already exists.'); return; }
+      S.cats[type].push(name); touch();
+    },
+  };
+
+  /* ---------- wiring ---------- */
+  document.addEventListener('click', e => {
+    if (e.target.id === 'sheet') { closeSheet(); return; }
+    const el = e.target.closest('[data-act]');
+    if (!el) return;
+    if (el.dataset.act !== 'erase' && ui.armed) ui.armed = false;
+    ACT[el.dataset.act]?.(el);
+  });
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && ui.sheet) closeSheet();
+    if ((e.key === 'Enter' || e.key === ' ') && e.target.matches?.('[role=button][data-act]')) { e.preventDefault(); ACT[e.target.dataset.act]?.(e.target); }
+  });
+  document.addEventListener('change', e => {
+    const el = e.target;
+    if (el.dataset.change) { CHANGE[el.dataset.change]?.(el); return; }
+    if (el.name === 'repeat' && el.type === 'radio') $('#taskDays').hidden = el.value !== 'custom';
+    if (el.name === 'type' && el.type === 'radio') ['expense', 'income'].forEach(t => { $('#cats-' + t).hidden = t !== el.value; });
+  });
+  document.addEventListener('submit', e => {
+    e.preventDefault();
+    FORMS[e.target.dataset.form]?.(e.target);
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) return;
+    const now = iso(new Date());
+    if (now !== TODAY) {
+      if (ui.day === TODAY) ui.day = now;
+      if (ui.month === TODAY.slice(0, 7)) ui.month = now.slice(0, 7);
+      TODAY = now; render();
+    }
+  });
+
+  render();
+})();
