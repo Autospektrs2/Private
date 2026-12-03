@@ -89,9 +89,9 @@
     }
     s.done[TODAY] = [s.tasks[0].id];
     const thisMonth = TODAY.slice(0, 7);
-    const add = (m, day, type, cat, amount, note = '') => {
+    const add = (m, day, type, cat, amount, note = '', receipt) => {
       const date = `${m}-${pad(Math.min(day, daysIn(m)))}`;
-      if (date <= TODAY) s.tx.push({ id: uid(), type, cat, amount, note, date });
+      if (date <= TODAY) s.tx.push({ id: uid(), type, cat, amount, note, date, ...(receipt ? { receipt } : {}) });
     };
     for (let back = 5; back >= 0; back--) {
       const m = addMonths(thisMonth, -back);
@@ -100,7 +100,16 @@
       add(m, 2, 'expense', 'Housing', 72000, 'Rent');
       add(m, 3, 'expense', 'Transport', 4500, 'Monthly pass');
       add(m, 6, 'expense', 'Bills', between(58, 112), 'Electricity and internet');
-      for (let d = 1; d <= 28; d += 3) add(m, d + Math.floor(rnd() * 2), 'expense', 'Groceries', between(16, 62));
+      const age = 5 - back;
+      for (let d = 1, k = 0; d <= 28; d += 3, k++) {
+        const item = (name, amount, extra = {}) => ({ name, qty: null, unit: '', unitPrice: null, amount, cat: '', ...extra });
+        const kg = Math.round((0.8 + rnd() * 0.8) * 1000) / 1000, perKg = 129 + age * 6 + Math.round(rnd() * 8);
+        const items = [item('Milk 1 l', 109 + age * 4 + Math.round(rnd() * 3)), item('Rye bread', 165 + age * 3)];
+        if (k % 2 === 0) items.push(item('Bananas', Math.round(kg * perKg), { qty: kg, unit: 'kg', unitPrice: perKg }));
+        if (k % 3 === 0) items.push(item('Coffee 250 g', 549 + age * 22 - (k === 6 ? 80 : 0)));
+        add(m, d + Math.floor(rnd() * 2), 'expense', 'Groceries', between(16, 62), '',
+          { time: '', address: '', pay: 'Card', discount: 0, tax: 0, shop: 'Corner market', items });
+      }
       for (let d = 4; d <= 28; d += 6) add(m, d, 'expense', 'Eating out', between(9, 38), rnd() > 0.5 ? 'Lunch' : 'Dinner');
       add(m, 12, 'expense', 'Fun', between(12, 45), 'Cinema');
       add(m, 22, 'expense', 'Fun', between(15, 60), 'Concert');
@@ -366,6 +375,93 @@
     return `<svg class="chart" viewBox="0 0 ${W} ${H}" role="group" aria-label="Income and spending for the last six months">${grid}${cols}</svg>`;
   }
 
+  /* Price per unit of every receipt item over time, across all months. */
+  function priceHistory() {
+    const map = new Map();
+    S.tx.forEach(t => {
+      if (t.type !== 'expense' || !t.receipt) return;
+      t.receipt.items.forEach(it => {
+        const price = it.unitPrice || (it.qty ? Math.round(it.amount / it.qty) : it.amount);
+        if (!price) return;
+        const key = it.name.toLowerCase();
+        const e = map.get(key) || { key, name: it.name, unit: '', pts: [] };
+        if (['kg', 'g', 'l'].includes(it.unit)) e.unit = it.unit;
+        e.pts.push({ date: t.date, price, shop: t.receipt.shop || '' });
+        map.set(key, e);
+      });
+    });
+    const list = [...map.values()];
+    list.forEach(e => e.pts.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0)));
+    return list.sort((a, b) => b.pts.length - a.pts.length || a.name.localeCompare(b.name));
+  }
+  function priceChart(pts, sel, monthly) {
+    const W = 340, H = 170, L = 48, R = 12, T = 14, B = 24;
+    const pw = W - L - R, ph = H - T - B;
+    const min = Math.min(...pts.map(p => p.price)), max = Math.max(...pts.map(p => p.price));
+    const step = niceMax(Math.max((max - min) / 2, max * 0.05, 1));
+    const lo = Math.floor(min / step) * step, hi = Math.max(Math.ceil(max / step) * step, lo + step);
+    const t0 = +parse(pts[0].date), t1 = +parse(pts[pts.length - 1].date);
+    const x = p => (t1 === t0 ? L + pw / 2 : L + (+parse(p.date) - t0) / (t1 - t0) * pw);
+    const y = v => T + ph - (v - lo) / (hi - lo) * ph;
+    const grid = [lo, (lo + hi) / 2, hi].map(v => `
+      <line x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}" class="grid"/>
+      <text x="${L - 8}" y="${y(v) + 4}" text-anchor="end" class="tick">${esc(money(Math.round(v)))}</text>`).join('');
+    const gap = pts.length > 1 ? pw / (pts.length - 1) : 28;
+    const dots = pts.map((p, i) => {
+      const tip = `${monthly ? monthName(p.date.slice(0, 7)) : dfmt(p.date, { day: 'numeric', month: 'short', year: 'numeric' })}: ${money(p.price)}`;
+      return `<g class="pt ${i === sel ? 'is-sel' : ''}" data-act="pricePoint" data-i="${i}" role="button" tabindex="0" aria-label="${esc(tip)}">
+        <title>${esc(tip)}</title>
+        <circle cx="${x(p)}" cy="${y(p.price)}" r="${Math.max(5, Math.min(14, gap / 2)).toFixed(1)}" class="hit"/>
+        <circle cx="${x(p)}" cy="${y(p.price)}" r="${i === sel ? 5.5 : 4}" class="p-dot"/>
+      </g>`;
+    }).join('');
+    const lab = d => dfmt(d, monthly ? { month: 'short', year: '2-digit' } : { day: 'numeric', month: 'short', year: '2-digit' });
+    return `<svg class="chart" viewBox="0 0 ${W} ${H}" role="group" aria-label="Price over time">${grid}
+      <polyline class="p-line" points="${pts.map(p => `${x(p).toFixed(1)},${y(p.price).toFixed(1)}`).join(' ')}"/>${dots}
+      <text x="${L}" y="${H - 6}" class="tick">${esc(lab(pts[0].date))}</text>
+      ${t1 !== t0 ? `<text x="${W - R}" y="${H - 6}" text-anchor="end" class="tick">${esc(lab(pts[pts.length - 1].date))}</text>` : ''}
+    </svg>`;
+  }
+  function priceCard() {
+    const all = priceHistory();
+    if (!all.length) return '';
+    const item = all.find(e => e.key === ui.priceItem) || all[0];
+    const raw = item.pts, last = raw[raw.length - 1], first = raw[0];
+    // An item bought many times is charted as one average per month so the points stay readable.
+    const monthly = raw.length > 14;
+    let pts = raw;
+    if (monthly) {
+      const by = new Map();
+      raw.forEach(q => { const m = q.date.slice(0, 7); by.set(m, [...(by.get(m) || []), q.price]); });
+      pts = [...by].slice(-14).map(([m, v]) => ({ date: m + '-01', price: Math.round(v.reduce((a, c) => a + c, 0) / v.length), n: v.length, shop: '' }));
+    }
+    const sel = ui.pricePoint != null && pts[ui.pricePoint] ? ui.pricePoint : pts.length - 1;
+    const p = pts[sel];
+    const per = item.unit ? ` per ${item.unit}` : '';
+    const lows = raw.map(q => q.price);
+    const diff = Math.round((last.price - first.price) / first.price * 100);
+    const change = raw.length < 2 ? 'Bought once so far' : diff === 0 ? `Same as ${monthName(first.date.slice(0, 7), { month: 'short', year: 'numeric' })}`
+      : `${diff > 0 ? '▲' : '▼'} ${Math.abs(diff)}% since ${monthName(first.date.slice(0, 7), { month: 'short', year: 'numeric' })}`;
+    return `<section class="card">
+      <h2>Price history</h2>
+      <select id="priceItem" data-change="priceItem" aria-label="Item">${all.map(e => `<option value="${esc(e.key)}" ${e === item ? 'selected' : ''}>${esc(e.name)} (${e.pts.length})</option>`).join('')}</select>
+      <dl class="stats">
+        <div><dt>Latest${esc(per)}</dt><dd class="num">${money(last.price)}</dd><dd class="meta">${esc(change)}</dd></div>
+        <div><dt>Lowest</dt><dd class="num">${money(Math.min(...lows))}</dd></div>
+        <div><dt>Highest</dt><dd class="num">${money(Math.max(...lows))}</dd></div>
+      </dl>
+      ${priceChart(pts, sel, monthly)}
+      <p class="readout">${monthly
+        ? `<strong>${esc(monthName(p.date.slice(0, 7)))}</strong> Average ${money(p.price)}${esc(per)} over ${p.n} purchase${p.n > 1 ? 's' : ''}.`
+        : `<strong>${esc(dfmt(p.date, { day: 'numeric', month: 'long', year: 'numeric' }))}</strong> ${money(p.price)}${esc(per)}${p.shop ? ` at ${esc(p.shop)}` : ''}.`}</p>
+      <p class="meta">From every scanned receipt, in all months. ${monthly ? 'Each point is a monthly average. Tap one for details.' : 'Tap a point to see that purchase.'}</p>
+      <details><summary>Show as a table</summary>
+        <div class="tablewrap"><table><thead><tr><th>Date</th><th>Shop</th><th>Price${esc(per)}</th></tr></thead>
+        <tbody>${[...raw].reverse().map(q => `<tr><td>${esc(dfmt(q.date, { day: 'numeric', month: 'short', year: '2-digit' }))}</td><td>${esc(q.shop || '–')}</td><td class="num">${money(q.price)}</td></tr>`).join('')}</tbody></table></div>
+      </details>
+    </section>`;
+  }
+
   function viewInsights() {
     const m = ui.month;
     const list = txIn(m);
@@ -433,6 +529,7 @@
         <span class="num">${money(it.amount)}</span>
       </div></li>`).join('')}</ul>
     </section>` : ''}
+    ${priceCard()}
     ${top.length ? `<section class="card">
       <h2>Biggest expenses</h2>
       <ul class="rows">${top.map(t => `<li><button class="row" data-act="editTx" data-id="${t.id}">
@@ -608,6 +705,7 @@
     shiftDay: el => { ui.day = addDays(ui.day, +el.dataset.n); render(); },
     goToday: () => { ui.day = TODAY; render(); },
     shiftMonth: el => { ui.month = addMonths(ui.month, +el.dataset.n); render(); },
+    pricePoint: el => { ui.pricePoint = +el.dataset.i; render(); },
     setMonth: el => { ui.month = el.dataset.month; render(); },
     startFresh: () => { S = blank(); touch(); toast('Example data removed'); },
     editTask: el => { const t = S.tasks.find(x => x.id === el.dataset.id); if (t) openTaskSheet({ ...t, days: [...t.days] }, false); },
@@ -664,7 +762,7 @@
           kind: 'tx', isNew: true, scan: r,
           tx: {
             id: uid(), type: 'expense', amount: r.amount || 0, cat: '', note: r.note, date: r.date || TODAY,
-            receipt: { time: r.time, address: r.address, pay: r.pay, discount: r.discount, tax: r.tax, items: r.items.map(it => ({ ...it, cat: guessCat(it.name) })) },
+            receipt: { shop: r.note, time: r.time, address: r.address, pay: r.pay, discount: r.discount, tax: r.tax, items: r.items.map(it => ({ ...it, cat: guessCat(it.name) })) },
           },
         };
         renderSheet();
@@ -674,6 +772,7 @@
         toast(navigator.onLine === false ? 'The scanner needs internet the first time it is used.' : 'Could not read that photo. Try another one.');
       }
     },
+    priceItem: el => { ui.priceItem = el.value; ui.pricePoint = null; render(); },
     setCurrency: el => { S.currency = el.value; touch(); },
     restore: el => {
       const file = el.files && el.files[0];
@@ -720,6 +819,7 @@
       t.date = f.date.value || TODAY;
       if (t.receipt) {
         t.receipt = {
+          shop: t.receipt.shop || '',
           time: f.rcTime.value, address: f.rcAddress.value.trim(), pay: f.rcPay.value,
           discount: parseAmount(f.rcDiscount.value) || 0, tax: parseAmount(f.rcTax.value) || 0,
           items: [...f.querySelectorAll('.items li')].map(li => {
@@ -734,7 +834,7 @@
         t.receipt.items.forEach(it => { if (it.cat) S.itemCats[it.name.toLowerCase()] = it.cat; });
         const mode = f.split ? f.split.value : 'one';
         if (mode !== 'one' && t.receipt.items.length > 1) {
-          const meta = { time: t.receipt.time, address: t.receipt.address, pay: t.receipt.pay };
+          const meta = { shop: t.receipt.shop, time: t.receipt.time, address: t.receipt.address, pay: t.receipt.pay };
           let made = [];
           if (mode === 'item') made = t.receipt.items.map(it => ({ cat: it.cat || t.cat, amount: it.amount, note: it.name, items: [it] }));
           else t.receipt.items.forEach(it => {

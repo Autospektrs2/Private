@@ -10,6 +10,7 @@
   --accent-soft: #e4ecfb;
   --income: #257de0;
   --spend: #f47230;
+  --price: #6a4ce2;
   --good-text: #006c10;
   --danger: #c2302f;
   --shade: rgba(19, 26, 36, .45);
@@ -21,7 +22,7 @@
   :root:not([data-theme="light"]) {
     --bg: #0e1217; --surface: #181d25; --ink: #eef1f5; --ink-2: #9aa5b4; --line: #2a313c;
     --accent: #6aa5f8; --accent-ink: #0b1220; --accent-soft: #1c2a44;
-    --income: #338ced; --spend: #e76624; --good-text: #4cc864; --danger: #f07a79;
+    --income: #338ced; --spend: #e76624; --price: #9887ef; --good-text: #4cc864; --danger: #f07a79;
     --shade: rgba(0, 0, 0, .6);
     color-scheme: dark;
   }
@@ -29,7 +30,7 @@
 :root[data-theme="dark"] {
   --bg: #0e1217; --surface: #181d25; --ink: #eef1f5; --ink-2: #9aa5b4; --line: #2a313c;
   --accent: #6aa5f8; --accent-ink: #0b1220; --accent-soft: #1c2a44;
-  --income: #338ced; --spend: #e76624; --good-text: #4cc864; --danger: #f07a79;
+  --income: #338ced; --spend: #e76624; --price: #9887ef; --good-text: #4cc864; --danger: #f07a79;
   --shade: rgba(0, 0, 0, .6);
   color-scheme: dark;
 }
@@ -210,6 +211,12 @@ div.row { cursor: default; }
 .chart path.s-income { fill: var(--income); }
 .chart path.s-spend { fill: var(--spend); }
 .chart .hit { fill: transparent; }
+.chart .p-line { fill: none; stroke: var(--price); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.chart .p-dot { fill: var(--price); stroke: var(--surface); stroke-width: 2; }
+.chart .pt { cursor: pointer; outline: none; }
+.chart .pt.is-sel .p-dot { stroke: var(--ink); }
+.chart .pt:focus-visible .hit { stroke: var(--accent); stroke-width: 2; }
+th:nth-child(2), td:nth-child(2) { text-align: left; }
 .chart .col { cursor: pointer; outline: none; }
 .chart .col.is-sel .hit { fill: var(--accent-soft); }
 .chart .col.is-sel .xlab { fill: var(--ink); font-weight: 700; }
