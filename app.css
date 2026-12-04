@@ -286,6 +286,12 @@ th { color: var(--ink-2); font-weight: 600; }
 input.amount { font: 700 1.5rem/1 var(--display); min-height: 56px; }
 .error { color: var(--danger); font-size: .875rem; }
 
+.switch { display: flex; align-items: center; gap: 10px; min-height: 44px; cursor: pointer; }
+.switch input { width: 22px; height: 22px; accent-color: var(--accent); flex: none; }
+textarea { width: 100%; padding: 10px 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--bg); color: inherit; font: 13px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 16px; word-break: break-all; resize: none; }
+ol.steps.meta { color: var(--ink-2); }
+.btn:disabled { opacity: .5; }
+
 #toast {
   position: fixed; left: 50%; transform: translateX(-50%); z-index: 40;
   bottom: calc(84px + env(safe-area-inset-bottom, 0px));

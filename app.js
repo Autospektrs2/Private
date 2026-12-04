@@ -5,6 +5,7 @@
 
   const KEY = 'daybook.v1';
   const PREVIEW = !!window.DAYBOOK_PREVIEW; // set by the hosted preview page
+  const SYNC = window.DaybookSync; // sync.js, left out of the preview
   const SCANNER = window.DaybookReceipt; // receipt.js, left out of the preview
   const DEFAULT_CATS = {
     expense: ['Groceries', 'Housing', 'Transport', 'Eating out', 'Bills', 'Health', 'Shopping', 'Fun', 'Other'],
@@ -52,6 +53,7 @@
     return {
       v: 1, currency: 'EUR', sample: false,
       tasks: [], done: {}, tx: [], itemCats: {},
+      me: '', sync: null, gone: {}, markTs: {}, setU: 0, // sharing: who I am, connection, deletions, tick times, settings time
       cats: { expense: [...DEFAULT_CATS.expense], income: [...DEFAULT_CATS.income] },
     };
   }
@@ -62,6 +64,8 @@
       ...b, ...o,
       done: o.done && typeof o.done === 'object' ? o.done : {},
       itemCats: o.itemCats && typeof o.itemCats === 'object' ? o.itemCats : {},
+      gone: o.gone && typeof o.gone === 'object' ? o.gone : {},
+      markTs: o.markTs && typeof o.markTs === 'object' ? o.markTs : {},
       cats: {
         expense: Array.isArray(o.cats?.expense) ? o.cats.expense : b.cats.expense,
         income: Array.isArray(o.cats?.income) ? o.cats.income : b.cats.income,
@@ -127,7 +131,11 @@
   }
   function save() {
     try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) { toast('Could not save. Storage is full or blocked.'); }
+    queueSync();
   }
+  /* Marks a record as just edited, and as mine if nobody owns it yet. Sharing merges on these. */
+  const stamp = r => { r.u = Date.now(); if (!r.by && S.me) r.by = S.me; return r; };
+  const forget = id => { if (S.sync) S.gone[id] = Date.now(); };
 
   let S = load();
   const ui = { tab: 'today', day: TODAY, month: TODAY.slice(0, 7), sheet: null, armed: false };
@@ -150,8 +158,9 @@
   function toggleTask(id, d) {
     const t = S.tasks.find(x => x.id === id);
     if (!t) return;
-    if (t.repeat === 'once') t.doneOn = t.doneOn ? null : d;
+    if (t.repeat === 'once') { t.doneOn = t.doneOn ? null : d; stamp(t); }
     else {
+      S.markTs[id + '|' + d] = Date.now();
       const list = S.done[d] || (S.done[d] = []);
       const i = list.indexOf(id);
       if (i >= 0) list.splice(i, 1); else list.push(id);
@@ -256,7 +265,8 @@
     const items = sorted.map(t => {
       const dn = isDone(t, d);
       const carried = t.repeat === 'once' && !t.doneOn && t.date < d;
-      const meta = carried ? `Left over from ${dfmt(t.date, { weekday: 'short', day: 'numeric', month: 'short' })}` : repeatLabel(t);
+      const meta = [carried ? `Left over from ${dfmt(t.date, { weekday: 'short', day: 'numeric', month: 'short' })}` : repeatLabel(t),
+        t.shared ? (t.by && t.by !== S.me ? `Shared by ${t.by}` : 'Shared') : ''].filter(Boolean).join(' · ');
       return `<li class="task ${dn ? 'is-done' : ''}">
         <label class="task-main">
           <input type="checkbox" data-change="toggleTask" data-id="${t.id}" ${dn ? 'checked' : ''}>
@@ -307,6 +317,8 @@
     </header>`;
   }
 
+  const rowMeta = t => [t.note, t.receipt?.time, S.sync && t.by && t.by !== S.me ? t.by : ''].filter(Boolean).join(' · ');
+
   function viewMoney() {
     const list = txIn(ui.month);
     const inc = sum(list, 'income'), exp = sum(list, 'expense');
@@ -317,7 +329,7 @@
       return `<section class="daygroup">
         <h3><span>${esc(dfmt(day, { weekday: 'short', day: 'numeric', month: 'short' }))}</span><span class="num">${money(net, { signed: true })}</span></h3>
         <ul class="rows">${rows.map(t => `<li><button class="row" data-act="editTx" data-id="${t.id}">
-          <span class="row-text"><span>${esc(t.cat)}</span>${t.note || t.receipt?.time ? `<span class="meta">${esc([t.note, t.receipt?.time].filter(Boolean).join(' · '))}</span>` : ''}</span>
+          <span class="row-text"><span>${esc(t.cat)}</span>${rowMeta(t) ? `<span class="meta">${esc(rowMeta(t))}</span>` : ''}</span>
           <span class="num ${t.type === 'income' ? 'is-income' : ''}">${money(t.type === 'income' ? t.amount : -t.amount, { signed: true })}</span>
         </button></li>`).join('')}</ul>
       </section>`;
@@ -555,9 +567,23 @@
     </section>
     <section class="card"><h2>Expense categories</h2>${catList('expense')}</section>
     <section class="card"><h2>Income categories</h2>${catList('income')}</section>
+    ${SYNC ? `<section class="card">
+      <h2>Sharing</h2>
+      ${S.sync ? `<p class="meta">Money and shared tasks are kept in step with the other phone. You are <strong>${esc(S.me)}</strong>.</p>
+        <p id="syncStatus" class="readout">${esc(syncStatus())}</p>
+        <div class="actions wrap">
+          <button class="btn" data-act="syncNow">Sync now</button>
+          <button class="btn" data-act="syncInvite">Invite a phone</button>
+          <button class="btn danger" data-act="syncStop">${ui.armedSync ? 'Tap again to stop' : 'Stop sharing here'}</button>
+        </div>` : `<p class="meta">Share money entries, and the tasks you choose, with another phone. The shared copy is encrypted on the phone before it is stored online.</p>
+        <div class="actions wrap">
+          <button class="btn" data-act="syncSheet" data-mode="create">Set up sharing</button>
+          <button class="btn" data-act="syncSheet" data-mode="join">Join with a code</button>
+        </div>`}
+    </section>` : ''}
     <section class="card">
       <h2>Backup</h2>
-      <p class="meta">Everything is stored on this device only. Save a backup now and then, and before changing phones.</p>
+      <p class="meta">${S.sync ? 'Shared entries also live on the other phone, but private tasks are stored on this device only.' : 'Everything is stored on this device only.'} Save a backup now and then, and before changing phones.</p>
       <div class="actions wrap">
         ${PREVIEW ? '' : '<button class="btn" data-act="exportFile">Save backup file</button>'}
         <button class="btn" data-act="copyBackup">Copy backup</button>
@@ -571,7 +597,7 @@
     </section>` : ''}
     <section class="card">
       <h2>Erase everything</h2>
-      <p class="meta">Removes all tasks, entries and categories from this device. This cannot be undone.</p>
+      <p class="meta">Removes all tasks, entries and categories from this device. This cannot be undone. Sharing is switched off on this phone first, so the other phone keeps its copy.</p>
       <button class="btn danger" data-act="erase">${ui.armed ? 'Tap again to erase' : 'Erase all data'}</button>
     </section>`;
   }
@@ -590,6 +616,7 @@
       <fieldset class="field" id="taskDays" ${t.repeat === 'custom' ? '' : 'hidden'}><legend>On these days</legend>
         <div class="chips">${WEEK.map(d => `<label class="chip"><input type="checkbox" name="days" value="${d}" ${t.days.includes(d) ? 'checked' : ''}><span>${DAY_SHORT[d]}</span></label>`).join('')}</div>
       </fieldset>
+      ${S.sync ? `<label class="switch"><input id="taskShared" name="shared" type="checkbox" ${t.shared ? 'checked' : ''}><span>Share this task with the other phone</span></label>` : ''}
       <div class="actions">
         ${sh.isNew ? '' : '<button type="button" class="btn danger" data-act="deleteTask">Delete</button>'}
         <button class="btn primary" type="submit">Save</button>
@@ -660,6 +687,44 @@
     </div>`;
   }
 
+  function sheetSync(sh) {
+    const head = title => `<header><h2>${title}</h2><button type="button" class="icon-btn" data-act="closeSheet" aria-label="Close">${ICON.close}</button></header>`;
+    const name = `<label class="field"><span>Your name (shown next to your entries)</span><input id="syncName" name="me" type="text" value="${esc(S.me)}" maxlength="20" required></label>`;
+    const tail = label => `<p class="error" id="syncError" hidden></p>
+      ${S.sample ? '<p class="meta">The example data on this phone is removed when sharing starts.</p>' : ''}
+      <div class="actions"><button class="btn primary" type="submit">${label}</button></div>`;
+    if (sh.mode === 'create') return `<form class="sheet-body" data-form="syncCreate" autocomplete="off">
+      ${head('Set up sharing')}
+      <ol class="steps meta">
+        <li>Create a free project at supabase.com.</li>
+        <li>In the project, open <strong>SQL Editor</strong>, paste the setup script and press Run.</li>
+        <li>Open <strong>Project Settings → API</strong> and copy the Project URL and the public (anon or publishable) key into the boxes below.</li>
+      </ol>
+      <button type="button" class="btn" data-act="syncCopySql">Copy setup script</button>
+      ${name}
+      <label class="field"><span>Project URL</span><input id="syncUrl" name="url" type="text" inputmode="url" autocapitalize="off" placeholder="https://abcdefgh.supabase.co" required></label>
+      <label class="field"><span>Public API key</span><input id="syncKey" name="key" type="text" autocapitalize="off" required></label>
+      ${tail('Start sharing')}
+    </form>`;
+    if (sh.mode === 'join') return `<form class="sheet-body" data-form="syncJoin" autocomplete="off">
+      ${head('Join with a code')}
+      <p class="meta">On the phone that already shares, open Settings → Sharing → Invite a phone, and send the code here.</p>
+      ${name}
+      <label class="field"><span>Invite code</span><textarea id="syncCode" name="code" rows="4" autocapitalize="off" placeholder="DAYBOOK-…" required></textarea></label>
+      ${tail('Join')}
+    </form>`;
+    return `<div class="sheet-body">
+      ${head('Invite a phone')}
+      <p class="meta">Send this code to the other phone by AirDrop or a private message. There, open Daybook → Settings → Sharing → Join with a code.</p>
+      <textarea id="inviteCode" rows="5" readonly>${esc(SYNC.invite(S.sync))}</textarea>
+      <p class="meta">Anyone who has this code can read and change the shared data, so do not post it anywhere.</p>
+      <div class="actions">
+        <button class="btn primary" data-act="syncCopyInvite">Copy code</button>
+        ${navigator.share ? '<button class="btn" data-act="syncShareInvite">Send…</button>' : ''}
+      </div>
+    </div>`;
+  }
+
   function sheetBusy() {
     return `<div class="sheet-body busy">
       <header><h2>Reading the receipt</h2><button type="button" class="icon-btn" data-act="closeSheet" aria-label="Cancel">${ICON.close}</button></header>
@@ -679,7 +744,7 @@
   function renderSheet() {
     const el = $('#sheet');
     if (!ui.sheet) { el.hidden = true; el.innerHTML = ''; return; }
-    const body = { task: sheetTask, tx: sheetTx, busy: sheetBusy }[ui.sheet.kind](ui.sheet);
+    const body = { task: sheetTask, tx: sheetTx, busy: sheetBusy, sync: sheetSync }[ui.sheet.kind](ui.sheet);
     el.innerHTML = `<div class="sheet" role="dialog" aria-modal="true">${body}</div>`;
     el.hidden = false;
     const first = el.querySelector(ui.sheet.kind === 'task' ? '#taskTitle' : '#txAmount');
@@ -695,6 +760,63 @@
   const closeSheet = () => { ui.sheet = null; renderSheet(); };
   const touch = () => { save(); render(); };
 
+  /* ---------- sharing ---------- */
+  const sync = { busy: false, again: false, timer: 0, error: '', last: 0 };
+  function syncStatus() {
+    if (sync.error) return 'Not syncing: ' + sync.error;
+    if (!sync.last) return 'Waiting for the first sync…';
+    return 'Last synced at ' + new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit' }).format(sync.last) + '.';
+  }
+  function queueSync() {
+    if (!S || !S.sync || sync.busy) { if (sync.busy) sync.again = true; return; }
+    clearTimeout(sync.timer);
+    sync.timer = setTimeout(syncNow, 1500);
+  }
+  /* Pull the shared copy, fold it into this phone, and push back if this phone has something newer. */
+  async function syncNow() {
+    if (!SYNC || !S.sync) return;
+    if (sync.busy) { sync.again = true; return; }
+    sync.busy = true;
+    clearTimeout(sync.timer);
+    const cfg = S.sync;
+    try {
+      for (let attempt = 0; attempt < 4; attempt++) {
+        const row = await SYNC.get(cfg);
+        const remote = row ? await SYNC.open(row.data, cfg.secret) : null;
+        if (S.sync !== cfg) return; // sharing was stopped meanwhile
+        if (remote && SYNC.merge(S, remote)) {
+          try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) { /* keep going; next save retries */ }
+          const typing = document.activeElement && document.activeElement.matches('#view input[type=text]');
+          if (!typing) render();
+        }
+        const mine = SYNC.canon(SYNC.payload(S));
+        if (remote && SYNC.canon(remote) === mine) break;
+        if (await SYNC.put(cfg, await SYNC.seal(mine, cfg.secret), row ? row.version : 0) !== -1) break;
+      }
+      sync.error = ''; sync.last = Date.now();
+    } catch (e) {
+      sync.error = e.name === 'OperationError' ? 'this phone cannot read the shared data. Join again with a fresh invite code.' : e.message;
+    } finally {
+      sync.busy = false;
+      const el = $('#syncStatus');
+      if (el) el.textContent = syncStatus();
+      if (sync.again) { sync.again = false; queueSync(); }
+    }
+  }
+  /* Turns sharing on for this phone. A phone that joins takes its settings from the shared copy. */
+  async function startSharing(cfg, me, joining) {
+    const row = await SYNC.get(cfg); // proves the address, key and setup script before anything changes
+    if (joining && !row) throw new Error('Nothing is shared under this code yet. On the first phone, tap Sync now and try again.');
+    if (row) await SYNC.open(row.data, cfg.secret).catch(() => { throw new Error('This code does not match the shared data. Ask for a fresh invite code.'); });
+    if (S.sample) S = blank();
+    S.me = me; S.sync = cfg; S.setU = joining ? 0 : Date.now();
+    S.tx.forEach(t => { if (!t.u) stamp(t); else if (!t.by) t.by = me; });
+    save(); render();
+    await syncNow();
+  }
+  const syncFormError = msg => { const el = $('#syncError'); if (el) { el.textContent = msg; el.hidden = false; } };
+  setInterval(() => { if (!document.hidden && S.sync) syncNow(); }, 20000);
+
   /* ---------- actions ---------- */
   function openTaskSheet(task, isNew) { ui.sheet = { kind: 'task', isNew, task }; renderSheet(); }
   const backupText = () => JSON.stringify(S, null, 1);
@@ -707,10 +829,27 @@
     shiftMonth: el => { ui.month = addMonths(ui.month, +el.dataset.n); render(); },
     pricePoint: el => { ui.pricePoint = +el.dataset.i; render(); },
     setMonth: el => { ui.month = el.dataset.month; render(); },
+    syncSheet: el => { ui.sheet = { kind: 'sync', isNew: true, mode: el.dataset.mode }; renderSheet(); },
+    syncInvite: () => { ui.sheet = { kind: 'sync', mode: 'invite' }; renderSheet(); },
+    syncNow: () => { syncNow(); toast('Syncing…'); },
+    syncStop: () => {
+      if (!ui.armedSync) { ui.armedSync = true; render(); return; }
+      ui.armedSync = false; S.sync = null; sync.error = ''; sync.last = 0; touch(); toast('Sharing stopped on this phone');
+    },
+    syncCopySql: async () => {
+      try { await navigator.clipboard.writeText(SYNC.SQL); toast('Setup script copied'); }
+      catch (e) { toast('Copying is blocked here.'); }
+    },
+    syncCopyInvite: async () => {
+      try { await navigator.clipboard.writeText(SYNC.invite(S.sync)); toast('Invite code copied'); }
+      catch (e) { $('#inviteCode').select(); toast('Select the code and copy it by hand.'); }
+    },
+    syncShareInvite: () => { navigator.share({ text: SYNC.invite(S.sync) }).catch(() => {}); },
     startFresh: () => { S = blank(); touch(); toast('Example data removed'); },
     editTask: el => { const t = S.tasks.find(x => x.id === el.dataset.id); if (t) openTaskSheet({ ...t, days: [...t.days] }, false); },
     deleteTask: () => {
       const id = ui.sheet.task.id;
+      if (S.tasks.some(t => t.id === id && t.shared)) forget(id);
       S.tasks = S.tasks.filter(t => t.id !== id);
       Object.keys(S.done).forEach(d => { S.done[d] = S.done[d].filter(x => x !== id); if (!S.done[d].length) delete S.done[d]; });
       closeSheet(); touch(); toast('Task deleted');
@@ -721,11 +860,11 @@
       renderSheet();
     },
     editTx: el => { const t = S.tx.find(x => x.id === el.dataset.id); if (t) { ui.sheet = { kind: 'tx', isNew: false, tx: JSON.parse(JSON.stringify(t)) }; renderSheet(); } },
-    deleteTx: () => { const id = ui.sheet.tx.id; S.tx = S.tx.filter(t => t.id !== id); closeSheet(); touch(); toast('Entry deleted'); },
+    deleteTx: () => { const id = ui.sheet.tx.id; forget(id); S.tx = S.tx.filter(t => t.id !== id); closeSheet(); touch(); toast('Entry deleted'); },
     closeSheet,
     dropItem: el => el.closest('li').remove(),
     useAmount: el => { $('#txAmount').value = (el.dataset.cents / 100).toFixed(2); $('#txError').hidden = true; },
-    delCat: el => { const { type, cat } = el.dataset; S.cats[type] = S.cats[type].filter(c => c !== cat); touch(); },
+    delCat: el => { const { type, cat } = el.dataset; S.cats[type] = S.cats[type].filter(c => c !== cat); S.setU = Date.now(); touch(); },
     erase: () => {
       if (!ui.armed) { ui.armed = true; render(); return; }
       ui.armed = false; S = blank(); touch(); toast('All data erased');
@@ -773,7 +912,7 @@
       }
     },
     priceItem: el => { ui.priceItem = el.value; ui.pricePoint = null; render(); },
-    setCurrency: el => { S.currency = el.value; touch(); },
+    setCurrency: el => { S.currency = el.value; S.setU = Date.now(); touch(); },
     restore: el => {
       const file = el.files && el.files[0];
       if (!file) return;
@@ -792,7 +931,7 @@
       if (!title) { f.title.focus(); return; }
       const task = { id: uid(), title, repeat, days: [], start: ui.day, date: ui.day, doneOn: null };
       if (repeat === 'custom') { task.days = [parse(ui.day).getDay()]; openTaskSheet(task, true); return; }
-      S.tasks.push(task); touch();
+      S.tasks.push(stamp(task)); touch();
       $('#quickTitle').focus();
     },
     task: f => {
@@ -804,6 +943,19 @@
       t.days = [...f.querySelectorAll('[name=days]:checked')].map(i => +i.value);
       if (t.repeat === 'custom' && !t.days.length) { toast('Pick at least one day.'); return; }
       if (t.repeat !== 'once') t.doneOn = null;
+      const was = !!t.shared, now = Date.now();
+      t.shared = f.shared ? f.shared.checked : was;
+      const marked = Object.keys(S.done).filter(d => S.done[d].includes(t.id));
+      if (was && !t.shared) {
+        // back to private: the shared copy is deleted for the other phone, this phone keeps it under a new id
+        const old = t.id;
+        forget(old); t.id = uid();
+        marked.forEach(d => { S.done[d] = S.done[d].map(x => (x === old ? t.id : x)); });
+        const at = S.tasks.findIndex(x => x.id === old);
+        if (at >= 0) S.tasks[at] = t;
+      }
+      if (!was && t.shared) marked.forEach(d => { S.markTs[t.id + '|' + d] = now; });
+      stamp(t);
       const i = S.tasks.findIndex(x => x.id === t.id);
       if (i >= 0) S.tasks[i] = t; else S.tasks.push(t);
       closeSheet(); touch();
@@ -831,7 +983,7 @@
             };
           }).filter(i => i.name && i.amount),
         };
-        t.receipt.items.forEach(it => { if (it.cat) S.itemCats[it.name.toLowerCase()] = it.cat; });
+        t.receipt.items.forEach(it => { if (it.cat && S.itemCats[it.name.toLowerCase()] !== it.cat) { S.itemCats[it.name.toLowerCase()] = it.cat; S.setU = Date.now(); } });
         const mode = f.split ? f.split.value : 'one';
         if (mode !== 'one' && t.receipt.items.length > 1) {
           const meta = { shop: t.receipt.shop, time: t.receipt.time, address: t.receipt.address, pay: t.receipt.pay };
@@ -852,25 +1004,38 @@
             if (own) own.amount += rest;
             else made.push({ cat: t.cat, amount: rest, note: [t.note, '(rest of receipt)'].filter(Boolean).join(' '), items: [] });
           }
-          made.forEach((e, k) => S.tx.push({
+          made.forEach((e, k) => S.tx.push(stamp({
             id: uid(), type: 'expense', cat: e.cat, amount: e.amount, note: e.note, date: t.date,
             receipt: { ...meta, discount: k ? 0 : t.receipt.discount, tax: k ? 0 : t.receipt.tax, items: e.items.map(it => ({ ...it, cat: '' })) },
-          }));
+          })));
           ui.month = t.date.slice(0, 7);
           closeSheet(); touch(); toast(`Saved as ${made.length} entries`);
           return;
         }
       }
+      stamp(t);
       const i = S.tx.findIndex(x => x.id === t.id);
       if (i >= 0) S.tx[i] = t; else S.tx.push(t);
       ui.month = t.date.slice(0, 7);
       closeSheet(); touch();
     },
+    syncCreate: async f => {
+      const btn = f.querySelector('[type=submit]');
+      btn.disabled = true;
+      try { await startSharing(SYNC.newConfig(f.url.value, f.key.value), f.me.value.trim(), false); ui.sheet = { kind: 'sync', mode: 'invite' }; renderSheet(); }
+      catch (e) { syncFormError(e.message); btn.disabled = false; }
+    },
+    syncJoin: async f => {
+      const btn = f.querySelector('[type=submit]');
+      btn.disabled = true;
+      try { await startSharing(SYNC.parseInvite(f.code.value), f.me.value.trim(), true); closeSheet(); toast('Joined. This phone now shares with the other one.'); }
+      catch (e) { syncFormError(e.message); btn.disabled = false; }
+    },
     addCat: f => {
       const name = f.name.value.trim(), type = f.dataset.type;
       if (!name) return;
       if (S.cats[type].some(c => c.toLowerCase() === name.toLowerCase())) { toast('That category already exists.'); return; }
-      S.cats[type].push(name); touch();
+      S.cats[type].push(name); S.setU = Date.now(); touch();
     },
   };
 
@@ -880,6 +1045,7 @@
     const el = e.target.closest('[data-act]');
     if (!el) return;
     if (el.dataset.act !== 'erase' && ui.armed) ui.armed = false;
+    if (el.dataset.act !== 'syncStop' && ui.armedSync) ui.armedSync = false;
     ACT[el.dataset.act]?.(el);
   });
   document.addEventListener('keydown', e => {
@@ -898,6 +1064,7 @@
   });
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) return;
+    if (S.sync) syncNow();
     const now = iso(new Date());
     if (now !== TODAY) {
       if (ui.day === TODAY) ui.day = now;
@@ -907,4 +1074,5 @@
   });
 
   render();
+  if (S.sync) syncNow();
 })();

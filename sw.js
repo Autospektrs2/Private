@@ -1,6 +1,6 @@
 // Offline support: try the network first so updates arrive, fall back to the cached copy.
 const CACHE = 'daybook-shell-v1';
-const SHELL = ['./', 'index.html', 'app.css', 'app.js', 'receipt.js', 'manifest.webmanifest', 'icons/icon-180.png', 'icons/icon-192.png', 'icons/icon-512.png'];
+const SHELL = ['./', 'index.html', 'app.css', 'app.js', 'receipt.js', 'sync.js', 'manifest.webmanifest', 'icons/icon-180.png', 'icons/icon-192.png', 'icons/icon-512.png'];
 
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL)).then(() => self.skipWaiting()));
