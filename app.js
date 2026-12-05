@@ -52,7 +52,7 @@
   function blank() {
     return {
       v: 1, currency: 'EUR', sample: false,
-      tasks: [], done: {}, tx: [], itemCats: {},
+      tasks: [], done: {}, tx: [], debts: [], itemCats: {},
       me: '', sync: null, gone: {}, markTs: {}, setU: 0, // sharing: who I am, connection, deletions, tick times, settings time
       cats: { expense: [...DEFAULT_CATS.expense], income: [...DEFAULT_CATS.income] },
     };
@@ -64,6 +64,7 @@
       ...b, ...o,
       done: o.done && typeof o.done === 'object' ? o.done : {},
       itemCats: o.itemCats && typeof o.itemCats === 'object' ? o.itemCats : {},
+      debts: Array.isArray(o.debts) ? o.debts : [],
       gone: o.gone && typeof o.gone === 'object' ? o.gone : {},
       markTs: o.markTs && typeof o.markTs === 'object' ? o.markTs : {},
       cats: {
@@ -120,6 +121,16 @@
       add(m, 15, 'expense', 'Shopping', between(25, 140), 'Clothes');
       if (rnd() > 0.5) add(m, 20, 'expense', 'Health', between(12, 55), 'Pharmacy');
     }
+    const owed = (kind, who, amount, extra) => s.debts.push({
+      id: uid(), kind, dir: 'owe', who, party: 'company', amount, paid: [], due: '', day: 0, urgency: 'soon', repeat: 'none', instal: 0, cat: 'Bills', note: '', settled: '', ...extra,
+    });
+    owed('bill', 'Electricity', 6400, { due: addDays(TODAY, 4), repeat: 'monthly' });
+    owed('bill', 'Phone plan', 1900, { due: addDays(TODAY, 12), repeat: 'monthly' });
+    owed('bill', 'Home insurance', 14500, { due: addDays(TODAY, 40), repeat: 'yearly' });
+    owed('debt', 'Marta', 8000, { party: 'person', urgency: 'now', due: addDays(TODAY, 2), note: 'Concert tickets' });
+    owed('debt', 'Car repair garage', 45000, { urgency: 'soon', repeat: 'monthly', instal: 15000, due: addDays(TODAY, 9), paid: [{ id: uid(), amount: 15000, date: addDays(TODAY, -21) }] });
+    owed('debt', 'Tom', 5000, { dir: 'owed', party: 'person', urgency: 'later' });
+    s.debts.forEach(d => { if (d.due) d.day = parse(d.due).getDate(); });
     return s;
   }
   function load() {
@@ -224,6 +235,7 @@
     today: svg('<rect x="4" y="5" width="16" height="15" rx="3"/><path d="M8 3v4M16 3v4M8.5 13l2.5 2.5 4.5-5"/>'),
     money: svg('<rect x="3" y="6" width="18" height="13" rx="3"/><path d="M3 10h18M15.5 14.5h2"/>'),
     insights: svg('<path d="M5 20V11M12 20V4M19 20v-6"/>'),
+    debts: svg('<path d="M6 3h12v18l-3-2-3 2-3-2-3 2z"/><path d="M9 8h6M9 12h6"/>'),
     settings: svg('<path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/>'),
     prev: svg('<path d="M14.5 6l-6 6 6 6"/>'),
     next: svg('<path d="M9.5 6l6 6-6 6"/>'),
@@ -283,6 +295,7 @@
       ${d !== TODAY ? '<button class="btn small" data-act="goToday">Back to today</button>' : ''}
     </header>
     ${sampleBanner()}
+    ${dueSoonCard()}
     <nav class="weekbar" aria-label="Pick a day">
       <button class="icon-btn" data-act="shiftDay" data-n="-7" aria-label="Previous week">${ICON.prev}</button>
       <div class="week">${week}</div>
@@ -551,6 +564,128 @@
     </section>` : ''}`;
   }
 
+  /* ---------- debts and bills ---------- */
+  const URGENCY = [['now', 'Right away'], ['soon', 'Soon'], ['later', 'Can wait']];
+  const REPEATS = [['none', 'Once'], ['weekly', 'Weekly'], ['monthly', 'Monthly'], ['yearly', 'Yearly']];
+  const label = (list, v) => (list.find(x => x[0] === v) || ['', ''])[1];
+  const paidSum = d => d.paid.reduce((a, p) => a + p.amount, 0);
+  const remaining = d => (d.kind === 'bill' ? d.amount : Math.max(0, d.amount - paidSum(d)));
+  const daysTo = date => Math.round((parse(date) - parse(TODAY)) / 864e5);
+  const overdue = d => !!d.due && d.due < TODAY;
+  function dueText(d) {
+    if (!d.due) return '';
+    const n = daysTo(d.due);
+    if (n < 0) return `Overdue by ${-n} day${n === -1 ? '' : 's'}`;
+    if (n === 0) return 'Due today';
+    if (n === 1) return 'Due tomorrow';
+    return n <= 14 ? `Due in ${n} days` : `Due ${dfmt(d.due, { day: 'numeric', month: 'short', ...(n > 300 ? { year: 'numeric' } : {}) })}`;
+  }
+  /* The next date in a weekly, monthly or yearly series, keeping the original day of the month. */
+  function nextDue(d) {
+    if (d.repeat === 'weekly') return addDays(d.due, 7);
+    const m = addMonths(d.due.slice(0, 7), d.repeat === 'yearly' ? 12 : 1);
+    return `${m}-${pad(Math.min(d.day || parse(d.due).getDate(), daysIn(m)))}`;
+  }
+  const rank = d => (overdue(d) ? 0 : d.kind === 'bill' ? 2 : { now: 1, soon: 2, later: 3 }[d.urgency] || 2);
+  const byUrgency = (a, b) => rank(a) - rank(b) || (a.due || '9999').localeCompare(b.due || '9999');
+  const openDebts = () => S.debts.filter(d => !d.settled);
+
+  function owedRow(d) {
+    const left = remaining(d), part = d.kind === 'debt' && paidSum(d) > 0;
+    const pill = overdue(d) ? '<span class="pill is-hot">Overdue</span>'
+      : d.kind === 'debt' ? `<span class="pill ${d.urgency === 'now' ? 'is-hot' : ''}">${label(URGENCY, d.urgency)}</span>` : '';
+    const meta = [d.kind === 'debt' ? (d.party === 'person' ? 'Person' : 'Company') : '', dueText(d),
+      d.repeat !== 'none' ? label(REPEATS, d.repeat) + (d.kind === 'debt' && d.instal ? ` ${money(d.instal)}` : '') : '',
+      S.sync && d.by && d.by !== S.me ? d.by : ''].filter(Boolean).join(' · ');
+    return `<li class="owed">
+      <button class="row" data-act="editDebt" data-id="${d.id}">
+        <span class="row-text"><span>${esc(d.who)} ${pill}</span>${meta ? `<span class="meta">${esc(meta)}</span>` : ''}
+          ${part ? `<span class="bar" role="img" aria-label="${Math.round(paidSum(d) / d.amount * 100)}% paid"><span style="width:${Math.min(100, paidSum(d) / d.amount * 100)}%"></span></span>` : ''}</span>
+        <span class="row-text right"><span class="num">${money(left)}</span>${part ? `<span class="meta num">of ${money(d.amount)}</span>` : ''}</span>
+      </button>
+      <button class="btn small" data-act="payDebt" data-id="${d.id}">${d.kind === 'bill' ? 'Paid' : d.dir === 'owe' ? 'Pay' : 'Received'}</button>
+    </li>`;
+  }
+  function dueSoonCard() {
+    if (ui.day !== TODAY) return '';
+    const soon = openDebts().filter(d => d.due && daysTo(d.due) <= 3 && d.dir !== 'owed').sort(byUrgency);
+    if (!soon.length) return '';
+    return `<button class="banner due" data-act="tab" data-tab="debts">
+      <span><strong>${soon.length === 1 ? esc(soon[0].who) : soon.length + ' payments'}</strong> ${soon.length === 1 ? esc(dueText(soon[0]).toLowerCase()) : 'due within 3 days'}</span>
+      <span class="num">${money(soon.reduce((a, d) => a + (d.instal && d.kind === 'debt' ? Math.min(d.instal, remaining(d)) : remaining(d)), 0))}</span>
+    </button>`;
+  }
+  function viewDebts() {
+    const open = openDebts().sort(byUrgency);
+    const bills = open.filter(d => d.kind === 'bill');
+    const owe = open.filter(d => d.kind === 'debt' && d.dir === 'owe');
+    const mine = open.filter(d => d.kind === 'debt' && d.dir === 'owed');
+    const done = S.debts.filter(d => d.settled).sort((a, b) => b.settled.localeCompare(a.settled));
+    const total = l => l.reduce((a, d) => a + remaining(d), 0);
+    const list = (title, l, empty) => `<section class="daygroup">
+      <h3><span>${title}</span><span class="num">${l.length ? money(total(l)) : ''}</span></h3>
+      ${l.length ? `<ul class="rows">${l.map(owedRow).join('')}</ul>` : `<p class="empty">${empty}</p>`}
+    </section>`;
+    return `<header class="top"><div><p class="eyebrow">Money</p><h1>Debts &amp; bills</h1></div></header>
+    ${sampleBanner()}
+    <section class="card">
+      <dl class="stats">
+        <div><dt>You owe</dt><dd class="num">${money(total(owe))}</dd></div>
+        <div><dt>Owed to you</dt><dd class="num">${money(total(mine))}</dd></div>
+        <div><dt>Bills in 30 days</dt><dd class="num">${money(total(bills.filter(d => daysTo(d.due) <= 30)))}</dd></div>
+      </dl>
+    </section>
+    <div class="actions">
+      <button class="btn primary" data-act="newDebt" data-kind="debt">Add debt</button>
+      <button class="btn" data-act="newDebt" data-kind="bill">Add bill</button>
+    </div>
+    ${list('Upcoming bills', bills, 'No bills waiting.')}
+    ${list('Debts you owe', owe, 'You owe nothing.')}
+    ${list('Owed to you', mine, 'Nobody owes you.')}
+    ${done.length ? `<details class="card"><summary>Settled (${done.length})</summary>
+      <ul class="rows">${done.map(d => `<li><button class="row" data-act="editDebt" data-id="${d.id}">
+        <span class="row-text"><span>${esc(d.who)}</span><span class="meta">Settled ${esc(dfmt(d.settled, { day: 'numeric', month: 'short', year: 'numeric' }))}</span></span>
+        <span class="num">${money(d.amount)}</span></button></li>`).join('')}</ul></details>` : ''}`;
+  }
+  function sheetDebt(sh) {
+    const d = sh.debt, bill = d.kind === 'bill';
+    const cats = [...new Set([...S.cats.expense, d.cat])].filter(Boolean);
+    return `<form class="sheet-body" data-form="debt">
+      <header><h2>${sh.isNew ? 'New' : 'Edit'} ${bill ? 'bill' : 'debt'}</h2><button type="button" class="icon-btn" data-act="closeSheet" aria-label="Close">${ICON.close}</button></header>
+      ${bill ? '' : seg('dir', [['owe', 'I owe'], ['owed', 'Owed to me']], d.dir)}
+      <label class="field"><span>${bill ? 'Bill' : 'Who'}</span><input id="debtWho" name="who" type="text" value="${esc(d.who)}" maxlength="50" placeholder="${bill ? 'Electricity, rent, phone…' : 'Name of the person or company'}" required></label>
+      ${bill ? '' : `<fieldset class="field"><legend>This is a</legend>${seg('party', [['person', 'Person'], ['company', 'Company']], d.party)}</fieldset>`}
+      <label class="field"><span>${bill ? 'Amount' : 'Total amount'} (${esc(S.currency)})</span><input id="debtAmount" class="amount num" name="amount" type="text" inputmode="decimal" placeholder="0.00" value="${d.amount ? (d.amount / 100).toFixed(2) : ''}" required></label>
+      <p class="error" id="debtError" hidden></p>
+      ${bill ? '' : `<fieldset class="field"><legend>How soon it needs sorting</legend>${seg('urgency', URGENCY, d.urgency)}</fieldset>`}
+      <label class="field"><span>${bill ? 'Due date' : 'Due date (optional)'}</span><input id="debtDue" name="due" type="date" value="${d.due}" ${bill ? 'required' : ''}></label>
+      <fieldset class="field"><legend>${bill ? 'Repeats' : 'Paid back in instalments'}</legend>${seg('repeat', bill ? REPEATS : [['none', 'No'], ...REPEATS.slice(1)], d.repeat)}</fieldset>
+      ${bill ? `<label class="field"><span>Category when paid</span><select id="debtCat" name="cat">${cats.map(c => `<option ${c === d.cat ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select></label>`
+        : `<label class="field"><span>Instalment amount (if it repeats)</span><input id="debtInstal" class="num" name="instal" type="text" inputmode="decimal" placeholder="0.00" value="${d.instal ? (d.instal / 100).toFixed(2) : ''}"></label>`}
+      <label class="field"><span>Note (optional)</span><input id="debtNote" name="note" type="text" value="${esc(d.note)}" maxlength="80"></label>
+      ${d.paid.length ? `<div class="field"><span>Payments so far: ${money(paidSum(d))}</span>
+        <ul class="rows plain">${d.paid.map(p => `<li class="owed"><div class="row"><span>${esc(dfmt(p.date, { day: 'numeric', month: 'short', year: 'numeric' }))}</span><span class="num">${money(p.amount)}</span></div>
+          <button type="button" class="icon-btn" data-act="delPayment" data-pid="${p.id}" aria-label="Remove this payment">${ICON.close}</button></li>`).join('')}</ul></div>` : ''}
+      <div class="actions">
+        ${sh.isNew ? '' : '<button type="button" class="btn danger" data-act="deleteDebt">Delete</button>'}
+        <button class="btn primary" type="submit">Save</button>
+      </div>
+    </form>`;
+  }
+  function sheetPay(sh) {
+    const d = sh.debt, bill = d.kind === 'bill', out = d.dir === 'owe';
+    const suggest = bill ? d.amount : Math.min(remaining(d), d.instal || remaining(d));
+    return `<form class="sheet-body" data-form="pay">
+      <header><h2>${bill ? 'Bill paid' : out ? 'Pay' : 'Payment received from'} ${bill ? '' : esc(d.who)}</h2><button type="button" class="icon-btn" data-act="closeSheet" aria-label="Close">${ICON.close}</button></header>
+      <p class="meta">${bill ? esc(d.who) + (d.repeat !== 'none' ? `. The next one is then set for ${esc(dfmt(nextDue(d), { day: 'numeric', month: 'long' }))}.` : '') : `${money(remaining(d))} still open.`}</p>
+      <label class="field"><span>Amount (${esc(S.currency)})</span><input id="payAmount" class="amount num" name="amount" type="text" inputmode="decimal" value="${(suggest / 100).toFixed(2)}" required></label>
+      <p class="error" id="payError" hidden>Enter an amount above zero, like 12.50.</p>
+      <label class="field"><span>Date</span><input id="payDate" name="date" type="date" value="${TODAY}" required></label>
+      <label class="switch"><input id="payLog" name="log" type="checkbox" checked><span>Also add it to Money as ${out ? 'an expense' : 'income'}</span></label>
+      <div class="actions"><button class="btn primary" type="submit">Save</button></div>
+    </form>`;
+  }
+
   function viewSettings() {
     const catList = type => `<ul class="chips">${S.cats[type].map(c => `<li class="chip static">${esc(c)}<button data-act="delCat" data-type="${type}" data-cat="${esc(c)}" aria-label="Remove ${esc(c)}">${ICON.close}</button></li>`).join('')}</ul>
       <form class="quick" data-form="addCat" data-type="${type}" autocomplete="off">
@@ -734,8 +869,8 @@
   }
 
   /* ---------- render ---------- */
-  const TABS = [['today', 'Today'], ['money', 'Money'], ['insights', 'Insights'], ['settings', 'Settings']];
-  const VIEWS = { today: viewToday, money: viewMoney, insights: viewInsights, settings: viewSettings };
+  const TABS = [['today', 'Today'], ['money', 'Money'], ['debts', 'Debts'], ['insights', 'Insights'], ['settings', 'Settings']];
+  const VIEWS = { today: viewToday, money: viewMoney, debts: viewDebts, insights: viewInsights, settings: viewSettings };
 
   function render() {
     $('#view').innerHTML = VIEWS[ui.tab]();
@@ -744,10 +879,10 @@
   function renderSheet() {
     const el = $('#sheet');
     if (!ui.sheet) { el.hidden = true; el.innerHTML = ''; return; }
-    const body = { task: sheetTask, tx: sheetTx, busy: sheetBusy, sync: sheetSync }[ui.sheet.kind](ui.sheet);
+    const body = { task: sheetTask, tx: sheetTx, busy: sheetBusy, sync: sheetSync, debt: sheetDebt, pay: sheetPay }[ui.sheet.kind](ui.sheet);
     el.innerHTML = `<div class="sheet" role="dialog" aria-modal="true">${body}</div>`;
     el.hidden = false;
-    const first = el.querySelector(ui.sheet.kind === 'task' ? '#taskTitle' : '#txAmount');
+    const first = el.querySelector({ task: '#taskTitle', debt: '#debtWho' }[ui.sheet.kind] || '#txAmount');
     if (first && ui.sheet.isNew) first.focus();
   }
   let toastTimer;
@@ -810,7 +945,7 @@
     if (row) await SYNC.open(row.data, cfg.secret).catch(() => { throw new Error('This code does not match the shared data. Ask for a fresh invite code.'); });
     if (S.sample) S = blank();
     S.me = me; S.sync = cfg; S.setU = joining ? 0 : Date.now();
-    S.tx.forEach(t => { if (!t.u) stamp(t); else if (!t.by) t.by = me; });
+    [...S.tx, ...S.debts].forEach(t => { if (!t.u) stamp(t); else if (!t.by) t.by = me; });
     save(); render();
     await syncNow();
   }
@@ -853,6 +988,25 @@
       S.tasks = S.tasks.filter(t => t.id !== id);
       Object.keys(S.done).forEach(d => { S.done[d] = S.done[d].filter(x => x !== id); if (!S.done[d].length) delete S.done[d]; });
       closeSheet(); touch(); toast('Task deleted');
+    },
+    newDebt: el => {
+      const bill = el.dataset.kind === 'bill';
+      ui.sheet = { kind: 'debt', isNew: true, debt: {
+        id: uid(), kind: el.dataset.kind, dir: 'owe', who: '', party: bill ? 'company' : 'person', amount: 0, paid: [], due: '', day: 0,
+        urgency: 'soon', repeat: bill ? 'monthly' : 'none', instal: 0, cat: S.cats.expense.includes('Bills') ? 'Bills' : S.cats.expense[0] || 'Other', note: '', settled: '',
+      } };
+      renderSheet();
+    },
+    editDebt: el => { const d = S.debts.find(x => x.id === el.dataset.id); if (d) { ui.sheet = { kind: 'debt', isNew: false, debt: JSON.parse(JSON.stringify(d)) }; renderSheet(); } },
+    payDebt: el => { const d = S.debts.find(x => x.id === el.dataset.id); if (d) { ui.sheet = { kind: 'pay', isNew: false, debt: d }; renderSheet(); } },
+    deleteDebt: () => { const id = ui.sheet.debt.id; forget(id); S.debts = S.debts.filter(d => d.id !== id); closeSheet(); touch(); toast('Deleted'); },
+    delPayment: el => {
+      const d = S.debts.find(x => x.id === ui.sheet.debt.id);
+      if (!d) return;
+      d.paid = d.paid.filter(p => p.id !== el.dataset.pid);
+      if (d.kind === 'debt' && remaining(d) > 0) d.settled = '';
+      stamp(d); save(); render();
+      ui.sheet = { kind: 'debt', isNew: false, debt: JSON.parse(JSON.stringify(d)) }; renderSheet();
     },
     newTx: el => {
       const date = ui.month === TODAY.slice(0, 7) ? TODAY : ui.month + '-01';
@@ -1031,6 +1185,44 @@
       try { await startSharing(SYNC.parseInvite(f.code.value), f.me.value.trim(), true); closeSheet(); toast('Joined. This phone now shares with the other one.'); }
       catch (e) { syncFormError(e.message); btn.disabled = false; }
     },
+    debt: f => {
+      const d = ui.sheet.debt, bill = d.kind === 'bill';
+      const fail = msg => { const el = $('#debtError'); el.textContent = msg; el.hidden = false; };
+      const amount = parseAmount(f.amount.value);
+      if (!amount) { fail('Enter an amount above zero, like 12.50.'); f.amount.focus(); return; }
+      d.who = f.who.value.trim(); d.amount = amount; d.note = f.note.value.trim();
+      d.due = f.due.value; d.day = d.due ? parse(d.due).getDate() : 0;
+      d.repeat = f.repeat.value;
+      if (bill) d.cat = f.cat.value;
+      else { d.dir = f.dir.value; d.party = f.party.value; d.urgency = f.urgency.value; d.instal = parseAmount(f.instal.value) || 0; }
+      if (d.repeat !== 'none' && !d.due) { fail('Pick a due date so the repeat has somewhere to start.'); return; }
+      if (!bill) d.settled = remaining(d) > 0 ? '' : d.settled || TODAY;
+      stamp(d);
+      const i = S.debts.findIndex(x => x.id === d.id);
+      if (i >= 0) S.debts[i] = d; else S.debts.push(d);
+      closeSheet(); touch();
+    },
+    pay: f => {
+      const d = ui.sheet.debt, bill = d.kind === 'bill';
+      const amount = parseAmount(f.amount.value), date = f.date.value || TODAY;
+      if (!amount) { $('#payError').hidden = false; f.amount.focus(); return; }
+      d.paid.push({ id: uid(), amount, date });
+      if (bill && d.repeat === 'none') d.settled = date;
+      else if (!bill && remaining(d) <= 0) d.settled = date;
+      else if (d.repeat !== 'none' && d.due) d.due = nextDue(d);
+      stamp(d);
+      if (f.log.checked) {
+        const out = d.dir === 'owe';
+        let cat = bill ? d.cat : 'Other';
+        if (!bill && out) {
+          cat = 'Debt payments';
+          if (!S.cats.expense.includes(cat)) { S.cats.expense.push(cat); S.setU = Date.now(); }
+        }
+        S.tx.push(stamp({ id: uid(), type: out ? 'expense' : 'income', cat, amount, date, note: bill ? d.who : out ? `Paid back ${d.who}` : `${d.who} paid back` }));
+      }
+      closeSheet(); touch();
+      toast(d.settled ? 'Settled' : bill ? `Paid. Next one ${dueText(d).toLowerCase()}.` : `${money(remaining(d))} still open`);
+    },
     addCat: f => {
       const name = f.name.value.trim(), type = f.dataset.type;
       if (!name) return;
@@ -1055,7 +1247,7 @@
   document.addEventListener('change', e => {
     const el = e.target;
     if (el.dataset.change) { CHANGE[el.dataset.change]?.(el); return; }
-    if (el.name === 'repeat' && el.type === 'radio') $('#taskDays').hidden = el.value !== 'custom';
+    if (el.name === 'repeat' && el.type === 'radio' && $('#taskDays')) $('#taskDays').hidden = el.value !== 'custom';
     if (el.name === 'type' && el.type === 'radio') ['expense', 'income'].forEach(t => { $('#cats-' + t).hidden = t !== el.value; });
   });
   document.addEventListener('submit', e => {

@@ -118,11 +118,11 @@ grant execute on function public.daybook_put(text, text, bigint) to anon;`;
       if (ids.has(id)) marks[k] = { v: (S.done[date] || []).includes(id) ? 1 : 0, u: S.markTs[k] };
     });
     return {
-      v: 1, tx: [...S.tx].sort(byId), tasks: shared.sort(byId), marks, gone: S.gone,
+      v: 1, tx: [...S.tx].sort(byId), debts: [...S.debts].sort(byId), tasks: shared.sort(byId), marks, gone: S.gone,
       set: { u: S.setU || 0, currency: S.currency, cats: S.cats, itemCats: S.itemCats },
     };
   }
-  const canon = p => stable({ ...p, tx: [...(p.tx || [])].sort(byId), tasks: [...(p.tasks || [])].sort(byId) });
+  const canon = p => stable({ ...p, tx: [...(p.tx || [])].sort(byId), debts: [...(p.debts || [])].sort(byId), tasks: [...(p.tasks || [])].sort(byId) });
 
   /* Folds the other copy into S. Returns true when S changed. */
   function merge(S, R) {
@@ -143,6 +143,7 @@ grant execute on function public.daybook_put(text, text, bigint) to anon;`;
       return kept;
     };
     S.tx = fold(S.tx, R.tx);
+    S.debts = fold(S.debts, R.debts);
     const shared = fold(S.tasks.filter(t => t.shared), R.tasks);
     S.tasks = [...S.tasks.filter(t => !t.shared), ...shared];
 
